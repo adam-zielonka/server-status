@@ -6,7 +6,9 @@ allowBuilds:
   core-js-pure: false
   fsevents: false
 
-# Remove after upstream lint dependencies adopt the fixed major.
+# Remove after upstream lint dependencies adopt the fixed major. 11.0.0-11.0.6
+# have their own advisory, so the pin follows the patched 11.x line.
 # https://github.com/advisories/GHSA-g3hv-75wg-m249
+# https://github.com/advisories/GHSA-cf2h-pxjq-68xw
 overrides:
-  'minimatch@>=7 <11.0.1': 11.0.1
+  'minimatch@>=7 <11.0.7': 11.0.12
