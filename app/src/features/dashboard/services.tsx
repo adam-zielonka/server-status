@@ -146,7 +146,7 @@ export function ServicesPage({ snapshot, now }: { snapshot?: TelemetrySnapshot; 
                 description={
                   snapshot.services.length
                     ? 'Try a different filter or service name.'
-                    : 'Add systemd units to the private collector configuration.'
+                    : 'Add systemd units in Settings.'
                 }
               />
             )}

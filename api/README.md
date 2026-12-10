@@ -38,45 +38,46 @@ CI additionally uses `go test -race ./...`, which needs cgo and a C compiler.
 
 ## Configuration
 
-The API reads `config.json` in the current working directory by default, or the
-path supplied with `--config`. Copy [config.example.json](config.example.json)
-to a private location and set `auth.users` and `auth.secret` before starting.
-Configuration uses JSON syntax and is never embedded in the executable. For a complete
-downloaded-binary installation with systemd credentials, see the
-[installation guide](../docs/installation.md); see also the [5.0 migration](../docs/migration-5.0.md).
-
-Version 4.6.1 removed Caddy/Virtual hosts monitoring. `/api/vhosts` now returns
-404, and the old `external` configuration option is ignored and can be removed.
+`serve` reads `config.json` in the current working directory by default, or the
+path supplied with `--config`; `collect` always requires `--config`. Both read
+the same file. Copy [config.minimal.json](../deploy/config.minimal.json) to a
+private location and set `server.users` and `server.secret` before starting.
+The [configuration reference](../docs/configuration.md) describes every field
+and which sections the dashboard's Settings page may change. Configuration is
+never embedded in the executable. For a complete downloaded-binary installation
+with systemd credentials, see the [installation guide](../docs/installation.md);
+to convert 5.x files, the [6.0 migration](../docs/migration-6.0.md).
 
 ## Run and CLI
 
 ```bash
 ./build/server-status serve --config /etc/server-status/config.json
 ./build/server-status serve --config /etc/server-status/config.json --listen 127.0.0.1:8080
+./build/server-status collect --config /etc/server-status/config.json
 ./build/server-status config check --config /etc/server-status/config.json
-./build/server-status config check --collector --config /etc/server-status/collector.json
-./build/server-status collect --config /etc/server-status/collector.json
+./build/server-status config migrate --config old-config.json --collector old-collector.json > config.json
 ./build/server-status version
 ./build/server-status --help
 ./build/server-status serve --help
 ```
 
-`serve` exposes the embedded dashboard at `/` and the existing authenticated API
-at `/api/*` on the same listener. No static directory, Node server, or second
+`serve` exposes the embedded dashboard at `/` and the authenticated API at
+`/api/*` on the same listener. No static directory, Node server, or second
 frontend port is needed. Configure HTTPS or your existing reverse proxy to forward
-**all paths** to this listener. Keep the API's configured loopback bind when using
-Tailscale Serve or another local proxy. The API requires JWT authentication. For separate static hosting, proxy `/api/`
-under the same browser origin; the API does not provide CORS. See the
+**all paths** to this listener. Keep the configured loopback bind when using
+Tailscale Serve or another local proxy. For separate static hosting, proxy
+`/api/` under the same browser origin; the API does not provide CORS. See the
 [API contract](../docs/api-contract.md) for envelopes and session behavior.
+Text assets are served gzip-compressed to clients that accept it.
 
 `--listen` overrides the configured bind address; bracket IPv6 addresses, for
 example `[::1]:4000`. `--api-only` disables static serving for Vite development
 or deployments that intentionally keep separate frontend hosting.
 
-`config check` validates API configuration by default; add `--collector` to
-validate collector configuration with an explicit `--config` path. Neither opens
-a listener, starts collection, prints credentials, or checks external services
-and telemetry file availability.
+`config check` validates the whole file and reports whether settings saved in
+the dashboard currently replace its `monitoring` section. It does not open a
+listener, start collection, print credentials, or check external services.
+`config migrate` prints a converted 5.x configuration to standard output.
 Validation failures and unknown commands exit with a nonzero status. `version`
 and help do not require a configuration file. SIGINT/SIGTERM stop the HTTP server
 with up to ten seconds to complete active requests.
@@ -85,7 +86,7 @@ with up to ten seconds to complete active requests.
 Run it from the systemd timer with its own permissions. The HTTP service and
 collector are separate processes using the same Go executable. Optional
 integrations use system tools such as `systemctl`, `du`, `tailscale`, `gh`
-and `psql`; see the [collector guide](../collector/README.md).
+and `psql`; see the [collector guide](../docs/collector.md).
 
 ## API Endpoints
 
@@ -125,31 +126,50 @@ All endpoints except `/api/auth` require authentication via JWT token.
 - Returns: Network interfaces and their statistics
 
 **GET** `/api/services`
-- Retrieve services status
-- Returns: Status of configured services (listening on specified ports).
+- Retrieve port check status
+- Returns: Status of `monitoring.ports` (services listening on the configured
+  ports of each configured host). Settings saved in the dashboard apply to the
+  next request.
 - Up to 16 connections are checked concurrently, with two-second connection
   timeouts and an eight-second request budget. Cancellation propagates to checks.
   An incomplete batch returns a source error, not an unchecked availability list.
 
 ## Optional operations telemetry
 
-**GET** `/api/telemetry` requires JWT authentication. It reads a snapshot from
-`telemetry_file` in the private API configuration. Without that option it returns
-`{"data":{"enabled":false}}`. Missing or invalid snapshots produce a generic
-error without exposing filesystem paths. See the [collector guide](../collector/README.md)
-for setup, data semantics, privacy boundaries, and the versioned snapshot format.
+**GET** `/api/telemetry` returns the collector's current snapshot from
+`collector.data_dir`. Without that setting it returns `{"data":{"enabled":false}}`.
+Missing or invalid snapshots produce a generic error without exposing filesystem
+paths.
+
+**GET** `/api/history` returns the retained resource samples (about 24 hours)
+as an array, or `[]` without a collector.
+
+Both are served from memory until the collector writes a new version, support
+`ETag`/`If-None-Match` and gzip, and require JWT authentication. See the
+[collector guide](../docs/collector.md) for setup, data semantics and privacy
+boundaries.
+
+## Settings
+
+**GET** `/api/config` returns the monitoring settings in force and read-only
+server facts for the dashboard's Settings page. **PUT** replaces the
+`monitoring` section with validated settings saved under `data_dir/panel/`;
+**DELETE** discards them. Neither can change sign-in, listener or the programs
+the collector may run. See the [API contract](../docs/api-contract.md#settings).
 
 ## Project structure
 
 - `status.go`: CLI, configuration flags, listener and graceful shutdown.
 - `server.go`: API routes and optional embedded dashboard handler.
-- `web/web.go`: embedded frontend and static-file serving.
-- `web/dist/`: generated production build, not tracked in Git.
+- `settings.go`: settings endpoint for the dashboard.
+- `config/`: the shared configuration file, validation, saved panel settings
+  and 5.x conversion.
 - `collector/`: Linux collection and optional integrations, invoked only by CLI.
 - `auth/`: JWT authentication.
-- `config/`: configuration loading and standalone validation.
-- `mods/`: system metrics and optional telemetry snapshot reader.
-- `utils/`: shared response types and helpers.
+- `mods/`: system metrics, port checks and the snapshot/history reader.
+- `respond/`: the JSON response envelope.
+- `web/web.go`: embedded frontend and static-file serving.
+- `web/dist/`: generated production build, not tracked in Git.
 
 ## Authentication
 

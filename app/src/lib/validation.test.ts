@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { demoTelemetry } from './demo'
+import { demoEndpoint, demoTelemetry } from './demo'
 import { monitoringIssues } from './monitoring'
 import { validEndpoint } from './validation'
 
@@ -24,8 +24,6 @@ function changed(path: string, value: unknown) {
 }
 
 const optionalDates = [
-  'sample_at',
-  'cpu_capacity.observed_since',
   'services.0.last_error_at',
   'directories.0.collected_at',
   'jobs.0.last_run_at',
@@ -45,7 +43,7 @@ const optionalDates = [
 ]
 
 describe('telemetry date contract', () => {
-  it.each(['collected_at', 'history.0.at', ...optionalDates])(
+  it.each(['collected_at', 'resources.at', ...optionalDates])(
     'validates %s before consumption',
     (path) => {
       for (const invalid of [
@@ -65,17 +63,24 @@ describe('telemetry date contract', () => {
       }
     },
   )
-  it.each(optionalDates)('accepts sensible missing/null dates in schema 1: %s', (path) => {
+  it.each(optionalDates)('accepts sensible missing/null dates in schema 2: %s', (path) => {
     for (const value of [null, undefined]) {
       const snapshot = changed(path, value)
       expect(validEndpoint('telemetry', snapshot)).toBe(true)
       expect(() => monitoringIssues(snapshot)).not.toThrow()
     }
   })
-  it('requires dates that identify the snapshot and history observations', () => {
-    for (const path of ['collected_at', 'history.0.at'])
+  it('requires dates that identify the snapshot and its observations', () => {
+    for (const path of ['collected_at', 'resources.at'])
       for (const value of [null, undefined])
         expect(validEndpoint('telemetry', changed(path, value))).toBe(false)
+    const history = demoTelemetry().history
+    expect(validEndpoint('history', history)).toBe(true)
+    expect(validEndpoint('history', [])).toBe(true)
+    for (const at of [null, undefined, 'not a date', '2026-02-30T12:00:00Z'])
+      expect(validEndpoint('history', [{ ...history[0], at }])).toBe(false)
+    for (const invalid of [null, {}, [null], [{ ...history[0], cpu_percent: '1' }]])
+      expect(validEndpoint('history', invalid)).toBe(false)
   })
   it('accepts systemd service error dates and displays them without a crash', () => {
     const snapshot = changed('services.0.last_error_at', 'Thu 2026-11-05 11:01:00 UTC')
@@ -85,7 +90,7 @@ describe('telemetry date contract', () => {
 })
 
 const optionalFields = [
-  'cpu_capacity',
+  'config_error',
   'tailscale',
   'software',
   'databases',
@@ -97,10 +102,11 @@ const optionalFields = [
   'container.memory_limit_bytes',
   'container.memory_current_bytes',
   'container.memory_working_set_bytes',
-  'processes.top_cpu.0.cpu_percent',
-  'processes.groups_cpu.0.instance_pid',
-  'processes.groups_cpu.0.member_pids',
-  'processes.groups_cpu.0.group_kind',
+  'processes.sample_seconds',
+  'processes.items.0.cpu_percent',
+  'processes.groups.0.instance_pid',
+  'processes.groups.0.member_pids',
+  'processes.groups.0.group_kind',
   'services.0.restarts',
   'services.0.error',
   'services.0.substate',
@@ -108,11 +114,10 @@ const optionalFields = [
   'directories.0.bytes',
   'jobs.0.max_age_seconds',
   'jobs.0.source_url',
-  'history.0.cpu_capacity_cores',
-  'history.0.cpu_usage_cores',
-  'history.0.memory_bytes',
-  'history.0.disk_used_bytes',
-  'history.0.directory_bytes',
+  'resources.cpu_capacity_cores',
+  'resources.memory_bytes',
+  'resources.disk_used_bytes',
+  'resources.directory_bytes',
   'databases.0.bytes',
   'databases.0.available_bytes',
   'databases.0.used_percent',
@@ -132,10 +137,60 @@ const optionalFields = [
   'tunnels.0.connections',
 ]
 
-describe('nullable schema 1 fields', () => {
+describe('nullable schema 2 fields', () => {
   it.each(optionalFields)('accepts unavailable %s but rejects wrong wire types', (path) => {
     for (const value of [null, undefined])
       expect(validEndpoint('telemetry', changed(path, value))).toBe(true)
     expect(validEndpoint('telemetry', changed(path, { unexpected: true }))).toBe(false)
+  })
+})
+
+describe('schema 2 structure', () => {
+  it('rejects snapshots from a schema 1 collector and missing current samples', () => {
+    expect(validEndpoint('telemetry', changed('schema_version', 1))).toBe(false)
+    expect(validEndpoint('telemetry', changed('resources', undefined))).toBe(false)
+    for (const field of ['items', 'groups'])
+      expect(validEndpoint('telemetry', changed(`processes.${field}`, null))).toBe(false)
+  })
+  it('does not require the separately served history inside a snapshot', () => {
+    expect(validEndpoint('telemetry', changed('history', undefined))).toBe(true)
+  })
+})
+
+describe('settings contract', () => {
+  const config = () => structuredClone(demoEndpoint('config'))
+  it('accepts normalized settings and optional fields', () => {
+    const state = config()
+    expect(validEndpoint('config', state)).toBe(true)
+    state.monitoring.cpu_capacity_cores = 1.5
+    state.monitoring.databases = [{ name: 'Example', kind: 'mysql', limit_bytes: 1000 }]
+    state.updated_at = new Date().toISOString()
+    state.error = 'Example problem'
+    expect(validEndpoint('config', state)).toBe(true)
+  })
+  it.each([
+    ['editable', 'yes'],
+    ['source', 'database'],
+    ['updated_at', 'not a date'],
+    ['monitoring', null],
+    ['monitoring.tailscale', 1],
+    ['monitoring.ports.hosts', [1]],
+    ['monitoring.ports.services', [{ name: 'SSH', port: '22' }]],
+    ['monitoring.intervals.remote_seconds', '300'],
+    ['monitoring.services', null],
+    ['monitoring.tasks', [{ name: 'Example', kind: 'cron', max_age_seconds: 60 }]],
+    ['monitoring.databases', [{ name: 'Example', kind: 'postgres' }]],
+    ['monitoring.tunnels', [{ name: 'Example', hostnames: 'a', metrics_port: 1 }]],
+    ['monitoring.software.tools', [{ name: 'Example', kind: 'npm', version_command: 'help' }]],
+    ['server.users', 'demo'],
+    ['collector.commands', { node: 1 }],
+    ['collector.enabled', null],
+  ])('rejects an invalid %s', (path, value) => {
+    const state = config()
+    const parts = path.split('.')
+    let row: Record<string, unknown> = state as unknown as Record<string, unknown>
+    for (const part of parts.slice(0, -1)) row = row[part] as Record<string, unknown>
+    row[parts.at(-1)!] = value
+    expect(validEndpoint('config', state)).toBe(false)
   })
 })

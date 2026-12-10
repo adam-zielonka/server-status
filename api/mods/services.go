@@ -22,20 +22,21 @@ type Host struct {
 	Open bool   `json:"open"`
 }
 
-func Services(ctx context.Context) ([]Service, error) {
-	services, hosts := config.GetServicesAndHosts()
-	return probeServices(ctx, services, hosts)
+// PortChecks probes the configured TCP ports on each configured host.
+func PortChecks(ctx context.Context, ports config.Ports) ([]Service, error) {
+	return probeServices(ctx, ports.Services, ports.Hosts)
 }
 
-func probeServices(ctx context.Context, services []config.Service, hosts []string) ([]Service, error) {
+func probeServices(ctx context.Context, services []config.PortService, hosts []string) ([]Service, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	result := make([]Service, len(services))
 	checks := []*Host{}
 	for i, service := range services {
-		result[i] = Service{Name: service.Name, Port: service.Port, Hosts: make([]*Host, len(hosts))}
+		port := strconv.Itoa(service.Port)
+		result[i] = Service{Name: service.Name, Port: port, Hosts: make([]*Host, len(hosts))}
 		for j, name := range hosts {
-			host := &Host{Name: name, Port: service.Port}
+			host := &Host{Name: name, Port: port}
 			result[i].Hosts[j] = host
 			checks = append(checks, host)
 		}

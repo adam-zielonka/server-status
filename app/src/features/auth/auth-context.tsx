@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { ApiError, authenticate, fetchEndpoint, isDemo } from '@/lib/api'
+import { ApiError, authenticate, clearResponseCache, fetchEndpoint, isDemo } from '@/lib/api'
 import { readSession, storeSession } from '@/lib/session'
 import type { Session } from '@/types'
 
@@ -30,6 +30,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(
     (message = '') => {
       queryClient.clear()
+      clearResponseCache()
       storeSession(null)
       setSession(null)
       setChecking(false)
@@ -67,6 +68,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const next = await authenticate(user.trim(), password)
       queryClient.clear()
+      clearResponseCache()
       storeSession(next)
       setSession(next)
       setValidationError('')

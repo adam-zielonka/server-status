@@ -37,22 +37,26 @@ Read the current [build and CLI guide](../../../api/README.md),
   credentials: embedded assets, JWT API access, collection and shutdown. Keep
   any collected host telemetry outside the checkout and remove the temporary
   data. Public fixtures and demo assets must remain synthetic.
-  From 5.0, `python3 scripts/smoke-release.py <native-binary> --previous
-  <previous-binary> --validator app/scripts/validate-telemetry.mjs` exercises this
-  path, including forward/repeat/reverse collection and retained sample fields.
-  It stores host-derived samples only in a temporary directory and removes them.
+  `python3 scripts/smoke-release.py <native-binary> --validator
+  app/scripts/validate-telemetry.mjs` exercises this path: importing history
+  from a 5.x snapshot, repeated collection, the settings panel round trip and
+  conditional/compressed responses. It stores host-derived samples only in a
+  temporary directory and removes them.
   `sh scripts/check-contract.sh` separately validates synthetic Go producer output
-  against the actual frontend validator; it runs in CI and `make test`.
+  (telemetry, history and settings) against the actual frontend validator; it
+  runs in CI and `make test`.
+- 6.0 changed the configuration file format. A release that changes it again
+  must keep `config migrate` (or an equivalent) working from the previous
+  format, and state in the migration guide what an operator has to move.
 - 5.0 rejects legacy JWTs. Check successful fresh authentication and expiration,
   and document the required sign-in. Configuration changes take effect after
   API restart; restoring previous credentials can revive their unexpired tokens.
   Never rotate an operator's credentials solely to test this: use synthetic
   configurations in the auth tests and release smoke check.
-- When retiring an integration, check older configuration/snapshot input and
-  the next collection's persisted state: removed polling/cache must disappear
-  without resetting resource history or CPU peak metadata. Removed API paths
-  must return 404 instead of dashboard HTML. Existing retirement tests cover
-  the queue and virtual-host removals in 4.6.0.
+- When retiring an integration, check the next collection's persisted state:
+  removed polling/cache must disappear without resetting resource history or
+  observed task outcomes. Removed API paths must return 404 instead of
+  dashboard HTML.
 - Generate `SHA256SUMS` from the final executable bytes, using plain filenames.
   Upload the two binaries and checksums to a draft release with the existing tag
   verified. Compare downloaded assets with the checksums before publication.

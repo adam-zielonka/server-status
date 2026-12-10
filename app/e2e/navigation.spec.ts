@@ -10,6 +10,7 @@ const views = [
   'System',
   'Software',
   'Tasks & backups',
+  'Settings',
   'Overview',
 ]
 
@@ -101,4 +102,35 @@ test('CPU uses one standard metric without extra scales or CPU set', async ({ pa
   ]) {
     await expect(page.getByText(name, { exact: true })).toHaveCount(0)
   }
+})
+
+test('settings can be edited, saved and restored in the demo', async ({ page }) => {
+  await page.goto('/#settings')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Settings')
+  await expect(page.getByText('Using the configuration file')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toHaveCount(0)
+  const service = page.getByRole('group', { name: 'service SSH', exact: true })
+  await service.getByLabel('Unit').fill('sshd.service')
+  await page.getByRole('button', { name: 'Add directory' }).click()
+  const directory = page.getByRole('group', { name: 'directory 3', exact: true })
+  await directory.getByLabel('Path').fill('/srv/example-cache')
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  await expect(bar).toBeInViewport()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await bar.getByRole('button', { name: 'Save settings' }).click()
+  await expect(page.getByText('Using settings saved in this panel')).toBeVisible()
+  await expect(page.getByText(/Settings saved\./)).toBeVisible()
+  await expect(bar).toHaveCount(0)
+  // Saved demo settings survive a visit to another view.
+  await navigation(page).locator('a[href="#overview"]').click()
+  await navigation(page).locator('a[href="#settings"]').click()
+  await expect(
+    page.getByRole('group', { name: 'service SSH', exact: true }).getByLabel('Unit'),
+  ).toHaveValue('sshd.service')
+  await page.getByRole('button', { name: 'Restore file configuration' }).click()
+  await page.getByRole('button', { name: 'Restore', exact: true }).click()
+  await expect(page.getByText('Using the configuration file')).toBeVisible()
+  await expect(
+    page.getByRole('group', { name: 'service SSH', exact: true }).getByLabel('Unit'),
+  ).toHaveValue('example-0.service')
 })

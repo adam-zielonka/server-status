@@ -8,6 +8,11 @@ User=server-status
 Group=server-status
 LoadCredential=config.json:/etc/server-status/config.json
 ExecStart=/opt/server-status/server-status serve --config %d/config.json
+# The only writable path: settings saved in the dashboard. The collector reads
+# them as untrusted input; everything else under collector.data_dir is read-only.
+StateDirectory=server-status/panel
+StateDirectoryMode=0700
+UMask=0077
 Restart=on-failure
 NoNewPrivileges=true
 ProtectSystem=strict

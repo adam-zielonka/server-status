@@ -12,7 +12,7 @@ import (
 func TestBackupStoreCapacityFreshnessAndPrivacy(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	path := filepath.Join(t.TempDir(), "status.json")
-	cfg := []BackupStore{{Name: "Example backup", StatusFile: path, MaxAge: 1800}}
+	cfg := []BackupStore{{Name: "Example backup", StatusFile: path, MaxAgeSeconds: 1800}}
 	for _, tc := range []struct {
 		body, status string
 		metrics      bool

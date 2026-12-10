@@ -39,13 +39,13 @@ func readBackupMeasurement(path string) (backupMeasurement, bool) {
 func collectBackupStores(config []BackupStore, now time.Time) []row {
 	result := []row{}
 	for _, item := range config {
-		entry := row{"name": item.Name, "status": "unknown", "checked_at": nil, "max_age_seconds": item.MaxAge}
+		entry := row{"name": item.Name, "status": "unknown", "checked_at": nil, "max_age_seconds": item.MaxAgeSeconds}
 		value, ok := readBackupMeasurement(item.StatusFile)
 		at, err := time.Parse(time.RFC3339Nano, value.CheckedAt)
 		if ok && err == nil {
 			entry["checked_at"] = iso(at)
 		}
-		if !ok || err != nil || at.After(now.Add(time.Minute)) || now.Sub(at) > time.Duration(item.MaxAge)*time.Second {
+		if !ok || err != nil || at.After(now.Add(time.Minute)) || now.Sub(at) > time.Duration(item.MaxAgeSeconds)*time.Second {
 			entry["error"] = "Backup storage measurement is unavailable or stale"
 		} else if (value.Status != "healthy" && value.Status != "warning" && value.Status != "failure") || value.Bytes == nil || value.LimitBytes == nil || *value.Bytes < 0 || *value.LimitBytes <= 0 {
 			entry["error"] = "Backup storage could not be checked"

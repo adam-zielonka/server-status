@@ -84,6 +84,20 @@ export interface MonitoringIssue {
   severity: 'critical' | 'warning'
 }
 
+// The current sample is polled more often than the recorded series, so join
+// them: charts and current readings then never disagree about the latest point.
+export function withCurrentSample(
+  history: HistoryPoint[] | undefined,
+  current: HistoryPoint,
+): HistoryPoint[] {
+  if (!history?.length) return [current]
+  const last = Date.parse(history[history.length - 1].at)
+  const at = Date.parse(current.at)
+  return Number.isFinite(at) && (!Number.isFinite(last) || at > last)
+    ? [...history, current]
+    : history
+}
+
 export function latestHistoryPoint(
   history: HistoryPoint[],
   now = Date.now(),
@@ -125,6 +139,12 @@ export function monitoringIssues(snapshot: TelemetrySnapshot, now = Date.now()):
       'samples',
       'Resource samples are stale or unavailable. Current CPU usage cannot be confirmed.',
       'overview',
+    )
+  if (snapshot.config_error)
+    add(
+      'settings',
+      'Panel settings were rejected; the collector is using the configuration file.',
+      'settings',
     )
   for (const service of snapshot.services)
     if (service.error || service.state !== 'active')

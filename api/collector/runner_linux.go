@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"status/config"
 	"syscall"
 	"time"
 )
@@ -15,7 +16,23 @@ import (
 var errQuery = errors.New("read-only query failed")
 
 type queryFunc func(context.Context, []string, time.Duration, map[string]string) ([]byte, error)
-type sampler struct{ query queryFunc }
+
+// sampler runs read-only queries. Programs are looked up by symbolic name in
+// the registry from the root-owned configuration; nil means built-in defaults.
+type sampler struct {
+	query           queryFunc
+	commands        map[string]string
+	githubConfigDir string
+	// systemd holds units read in one batch for this run, by owner and unit.
+	systemd map[[2]string]map[string]string
+}
+
+func (s sampler) command(name string) string {
+	if s.commands != nil {
+		return s.commands[name]
+	}
+	return config.DefaultCommands[name]
+}
 
 // Bound output and discard stderr: tools can print credentials on failure.
 type boundedOutput struct{ bytes.Buffer }

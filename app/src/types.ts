@@ -67,12 +67,12 @@ export interface ProcessInfo {
   rss_bytes: number
   cpu_percent?: number | null
 }
+// CPU values are averaged over sample_seconds, the time since the previous
+// collector run. It is null (and every cpu_percent with it) on a first run.
 export interface Processes {
-  groups_cpu: ProcessInfo[]
-  groups_memory: ProcessInfo[]
-  top_cpu: ProcessInfo[]
-  top_memory: ProcessInfo[]
-  sample_seconds: number
+  items: ProcessInfo[]
+  groups: ProcessInfo[]
+  sample_seconds: number | null
   cpu_basis: string
 }
 export interface ContainerInfo {
@@ -126,13 +126,9 @@ export interface Job {
   error?: string | null
 }
 export type HistoryMetric = 'cpu_percent' | 'memory_percent' | 'disk_percent'
-export interface CPUCapacity {
-  peak_cores: number
-  observed_since?: string | null
-}
+// directory_bytes is present only on samples where a directory was rescanned.
 export interface HistoryPoint {
   at: string
-  cpu_usage_cores?: number | null
   cpu_capacity_cores?: number | null
   cpu_percent: number | null
   memory_percent: number | null
@@ -208,16 +204,18 @@ export interface SoftwareInfo {
     }[]
   } | null
 }
-export interface TelemetrySnapshot {
+// The /api/telemetry payload. `resources` is the current sample; the 24-hour
+// series is served separately by /api/history.
+export interface TelemetryData {
   enabled: true
-  schema_version: 1
+  schema_version: 2
   collected_at: string
-  sample_at?: string | null
   sample_interval_seconds: number
+  config_error?: string | null
+  resources: HistoryPoint
   services: ServiceHealth[]
   processes: Processes
   container: ContainerInfo
-  cpu_capacity?: CPUCapacity | null
   tailscale?: TailscaleInfo | null
   databases?: DatabaseInfo[] | null
   backup_stores?: BackupStoreInfo[] | null
@@ -225,9 +223,98 @@ export interface TelemetrySnapshot {
   tunnels?: TunnelInfo[] | null
   directories: DirectoryInfo[]
   jobs: Job[]
+}
+// The dashboard's view of monitoring: telemetry joined with recorded history.
+// Without a loaded history it holds the current sample only.
+export interface TelemetrySnapshot extends TelemetryData {
   history: HistoryPoint[]
 }
-export type Telemetry = TelemetrySnapshot | { enabled: false }
+export type Telemetry = TelemetryData | { enabled: false }
+
+// Monitoring settings, editable in the Settings page. Optional strings may be
+// omitted by the server when empty.
+export interface MonitoringPort {
+  name: string
+  port: number
+}
+export interface MonitoringService {
+  name: string
+  unit: string
+  user?: string
+}
+export interface MonitoringDirectory {
+  name: string
+  path: string
+}
+export interface MonitoringTask {
+  name: string
+  kind: 'systemd' | 'github'
+  category?: string
+  unit?: string
+  user?: string
+  timer?: string
+  repository?: string
+  workflow?: string
+  max_age_seconds: number
+}
+export interface MonitoringDatabase {
+  name: string
+  kind: 'postgres' | 'mysql' | 'mariadb'
+  limit_bytes: number
+  service?: string
+  service_file?: string
+  config_file?: string
+}
+export interface MonitoringTunnel {
+  name: string
+  hostnames: string[]
+  metrics_port: number
+  expected_connections: number
+}
+export interface MonitoringBackupStore {
+  name: string
+  status_file: string
+  max_age_seconds: number
+}
+export interface MonitoringTool {
+  name: string
+  kind: 'npm' | 'github' | 'node' | 'go' | 'apt' | 'manual'
+  command?: string
+  package?: string
+  repository?: string
+  channel?: string
+  version_command?: '' | 'version'
+}
+export interface Monitoring {
+  ports: { hosts: string[]; services: MonitoringPort[] }
+  intervals: { directories_seconds: number; remote_seconds: number; software_seconds: number }
+  cpu_capacity_cores?: number | null
+  tailscale: boolean
+  services: MonitoringService[]
+  directories: MonitoringDirectory[]
+  tasks: MonitoringTask[]
+  databases: MonitoringDatabase[]
+  tunnels: MonitoringTunnel[]
+  backup_stores: MonitoringBackupStore[]
+  software: { apt: boolean; tools: MonitoringTool[] }
+}
+// `server` and `collector` are managed in the root-owned configuration file
+// and are read-only here; they never contain secrets.
+export interface ConfigState {
+  editable: boolean
+  source: 'file' | 'panel'
+  updated_at: string | null
+  error: string | null
+  monitoring: Monitoring
+  server: { listen: string; session_ttl_seconds: number; users: string[] }
+  collector: {
+    enabled: boolean
+    data_dir: string
+    sample_interval_seconds: number
+    commands: Record<string, string>
+    github_config_dir: string
+  }
+}
 export interface EndpointMap {
   ok: string
   system: SystemInfo
@@ -237,7 +324,17 @@ export interface EndpointMap {
   net: NetworkInterface[]
   services: PortService[]
   telemetry: Telemetry
+  history: HistoryPoint[]
+  config: ConfigState
 }
 export type Endpoint = keyof EndpointMap
 export type Page =
-  'overview' | 'services' | 'processes' | 'storage' | 'network' | 'system' | 'tasks' | 'software'
+  | 'overview'
+  | 'services'
+  | 'processes'
+  | 'storage'
+  | 'network'
+  | 'system'
+  | 'tasks'
+  | 'software'
+  | 'settings'

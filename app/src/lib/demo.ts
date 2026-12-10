@@ -1,23 +1,32 @@
-import type { Endpoint, EndpointMap, ProcessInfo, TelemetrySnapshot } from '@/types'
+import type {
+  ConfigState,
+  Endpoint,
+  EndpointMap,
+  HistoryPoint,
+  Monitoring,
+  ProcessInfo,
+  TelemetrySnapshot,
+} from '@/types'
 
 // Every value in this module is synthetic. Never import production snapshots.
 export function demoTelemetry(now = Date.now()): TelemetrySnapshot {
   const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString()
-  const history = Array.from({ length: 1440 }, (_, i) => {
+  const directoryBytes = (i: number) => ({
+    'Application data': 2 * 1024 ** 3 + i * 32000,
+    'System logs': 120 * 1024 ** 2 + i * 1200,
+  })
+  const history: HistoryPoint[] = Array.from({ length: 1440 }, (_, i) => {
     const wave = (Math.sin(i / 35) + 1) / 2
     return {
       at: at((1439 - i) * 60),
       cpu_percent: 8 + wave * 35,
-      cpu_usage_cores: ((8 + wave * 35) / 100) * 2,
       cpu_capacity_cores: 2,
       memory_percent: 32 + wave * 12,
       disk_percent: 24 + i / 1440,
       memory_bytes: ((32 + wave * 12) / 100) * 8 * 1024 ** 3,
       disk_used_bytes: ((24 + i / 1440) / 100) * 80 * 1024 ** 3,
-      directory_bytes: {
-        'Application data': 2 * 1024 ** 3 + i * 32000,
-        'System logs': 120 * 1024 ** 2 + i * 1200,
-      },
+      // Directories are rescanned every 15 minutes, not with every sample.
+      ...(i % 15 === 14 ? { directory_bytes: directoryBytes(i) } : {}),
     }
   })
   const processes: ProcessInfo[] = [
@@ -103,12 +112,12 @@ export function demoTelemetry(now = Date.now()): TelemetrySnapshot {
     },
   ]
   return {
-    schema_version: 1,
+    schema_version: 2,
     enabled: true,
     collected_at: at(0),
     sample_interval_seconds: 60,
+    resources: history.at(-1)!,
     history,
-    cpu_capacity: { peak_cores: 0.86, observed_since: history[0].at },
     services: [
       'SSH',
       'Application',
@@ -128,11 +137,9 @@ export function demoTelemetry(now = Date.now()): TelemetrySnapshot {
     })),
     processes: {
       cpu_basis: '100% equals one logical CPU',
-      sample_seconds: 1,
-      groups_cpu: [...groups].sort((a, b) => (b.cpu_percent || 0) - (a.cpu_percent || 0)),
-      groups_memory: [...groups].sort((a, b) => b.rss_bytes - a.rss_bytes),
-      top_cpu: processes,
-      top_memory: [...processes].sort((a, b) => b.rss_bytes - a.rss_bytes),
+      sample_seconds: 60,
+      items: processes,
+      groups,
     },
     container: {
       virtualization: 'lxc',
@@ -232,12 +239,12 @@ export function demoTelemetry(now = Date.now()): TelemetrySnapshot {
     directories: [
       {
         name: 'Application data',
-        bytes: history.at(-1)!.directory_bytes['Application data'],
+        bytes: directoryBytes(1439)['Application data'],
         collected_at: at(120),
       },
       {
         name: 'System logs',
-        bytes: history.at(-1)!.directory_bytes['System logs'],
+        bytes: directoryBytes(1439)['System logs'],
         collected_at: at(120),
       },
     ],
@@ -267,7 +274,118 @@ export function demoTelemetry(now = Date.now()): TelemetrySnapshot {
   }
 }
 
+// The settings the synthetic server starts with. They mirror the demo snapshot.
+function demoMonitoring(): Monitoring {
+  return {
+    ports: {
+      hosts: ['127.0.0.1', '100.64.0.10'],
+      services: [
+        { name: 'SSH', port: 22 },
+        { name: 'Application', port: 4000 },
+      ],
+    },
+    intervals: { directories_seconds: 900, remote_seconds: 300, software_seconds: 21600 },
+    cpu_capacity_cores: null,
+    tailscale: true,
+    services: [
+      'SSH',
+      'Application',
+      'Tailscale',
+      'Background worker',
+      'Database',
+      'Server Status',
+    ].map((name, i) => ({ name, unit: `example-${i}.service` })),
+    directories: [
+      { name: 'Application data', path: '/srv/example' },
+      { name: 'System logs', path: '/var/log' },
+    ],
+    tasks: [
+      {
+        name: 'Scheduled maintenance',
+        kind: 'systemd',
+        category: 'maintenance',
+        unit: 'example-maintenance.service',
+        timer: 'example-maintenance.timer',
+        max_age_seconds: 7200,
+      },
+      {
+        name: 'Application backup',
+        kind: 'github',
+        category: 'backup',
+        repository: 'example/project',
+        workflow: 'backup.yml',
+        max_age_seconds: 172800,
+      },
+    ],
+    databases: [],
+    tunnels: [
+      {
+        name: 'Example application tunnel',
+        hostnames: ['app.example.com'],
+        metrics_port: 20241,
+        expected_connections: 4,
+      },
+    ],
+    backup_stores: [
+      {
+        name: 'Configuration backups',
+        status_file: '/var/lib/example-backup/status.json',
+        max_age_seconds: 1800,
+      },
+    ],
+    software: {
+      apt: true,
+      tools: [
+        { name: 'Node.js', kind: 'node', command: 'node' },
+        { name: 'pnpm', kind: 'npm', command: 'pnpm', package: 'pnpm', channel: 'latest' },
+        { name: 'Example CLI', kind: 'github', command: 'example', repository: 'example/project' },
+      ],
+    },
+  }
+}
+
+function demoConfig(monitoring: Monitoring, source: ConfigState['source']): ConfigState {
+  return {
+    editable: true,
+    source,
+    updated_at: source === 'panel' ? new Date().toISOString() : null,
+    error: null,
+    monitoring,
+    server: { listen: '127.0.0.1:4000', session_ttl_seconds: 43200, users: ['demo'] },
+    collector: {
+      enabled: true,
+      data_dir: '/var/lib/server-status',
+      sample_interval_seconds: 60,
+      commands: {
+        systemctl: '/usr/bin/systemctl',
+        du: '/usr/bin/du',
+        gh: '/usr/bin/gh',
+        psql: '/usr/bin/psql',
+        tailscale: '/usr/bin/tailscale',
+        node: '/usr/bin/node',
+        pnpm: '/usr/local/bin/pnpm',
+        example: '/usr/local/bin/example',
+      },
+      github_config_dir: '',
+    },
+  }
+}
+
+// Demo edits live in this tab's memory only; nothing is sent or stored.
+let demoSettings: ConfigState | undefined
+
+export function demoSaveConfig(monitoring: Monitoring): ConfigState {
+  demoSettings = demoConfig(structuredClone(monitoring), 'panel')
+  return structuredClone(demoSettings)
+}
+
+export function demoResetConfig(): ConfigState {
+  demoSettings = undefined
+  return demoConfig(demoMonitoring(), 'file')
+}
+
 export function demoEndpoint<K extends Endpoint>(endpoint: K): EndpointMap[K] {
+  const telemetry = demoTelemetry()
   const data: EndpointMap = {
     ok: 'ok',
     system: {
@@ -326,7 +444,9 @@ export function demoEndpoint<K extends Endpoint>(endpoint: K): EndpointMap[K] {
         ],
       },
     ],
-    telemetry: demoTelemetry(),
+    telemetry,
+    history: telemetry.history,
+    config: structuredClone(demoSettings) ?? demoConfig(demoMonitoring(), 'file'),
   }
   return data[endpoint]
 }

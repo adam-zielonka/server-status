@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"status/config"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -72,8 +74,8 @@ func TestProcessGroups(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := topProcesses(tc.processes, tc.processes, 1, 100)
-			groups := result["groups_memory"].([]row)
+			result := topProcesses(baseline(tc.processes), tc.processes, 1, 100)
+			groups := result["groups"].([]row)
 			if len(groups) != len(tc.groups) {
 				t.Fatalf("got %d groups, want %d", len(groups), len(tc.groups))
 			}
@@ -114,28 +116,28 @@ func TestProcessCPUSampling(t *testing.T) {
 		{"regressed counter", process{Start: 1, Ticks: 100}, process{Start: 1, Ticks: 10}, float64(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := topProcesses(map[int]process{10: tc.before}, map[int]process{10: tc.after}, 1, 100)
-			if got := result["top_cpu"].([]row)[0]["cpu_percent"]; got != tc.want {
+			result := topProcesses(baseline(map[int]process{10: tc.before}), map[int]process{10: tc.after}, 1, 100)
+			if got := result["items"].([]row)[0]["cpu_percent"]; got != tc.want {
 				t.Fatalf("CPU got %v, want %v", got, tc.want)
 			}
 		})
 	}
 	after := map[int]process{10: {Executable: "chrome", Start: 1, Ticks: 10}, 11: {Executable: "chrome", PPID: 10, Start: 1, Ticks: 20}}
 	first := map[int]process{10: {Start: 1, Ticks: 0}, 11: {Start: 1, Ticks: 0}}
-	result := topProcesses(first, after, 1, 100)
-	if result["groups_cpu"].([]row)[0]["cpu_percent"] != float64(30) {
+	result := topProcesses(baseline(first), after, 1, 100)
+	if result["groups"].([]row)[0]["cpu_percent"] != float64(30) {
 		t.Fatal("group CPU should sum complete samples")
 	}
 	delete(first, 11)
-	result = topProcesses(first, after, 1, 100)
-	if result["groups_cpu"].([]row)[0]["cpu_percent"] != nil {
+	result = topProcesses(baseline(first), after, 1, 100)
+	if result["groups"].([]row)[0]["cpu_percent"] != nil {
 		t.Fatal("incomplete group CPU must be unknown")
 	}
 	p := after[10]
 	p.PPID = 11
 	after[10] = p
-	result = topProcesses(first, after, 1, 100)
-	if len(result["top_memory"].([]row)) != 2 {
+	result = topProcesses(baseline(first), after, 1, 100)
+	if len(result["items"].([]row)) != 2 {
 		t.Fatal("cyclic ancestry lost processes")
 	}
 }
@@ -148,11 +150,11 @@ func TestCompleteRankingsAndStatParsing(t *testing.T) {
 	for pid := 200; pid < 215; pid++ {
 		items[pid] = process{Name: "worker", Executable: "worker", PPID: 1, Start: uint64(pid), RSS: int64(pid)}
 	}
-	result := topProcesses(items, items, 1, 100)
-	if len(result["top_memory"].([]row)) != 140 || len(result["groups_memory"].([]row)) != 16 {
+	result := topProcesses(baseline(items), items, 1, 100)
+	if len(result["items"].([]row)) != 140 || len(result["groups"].([]row)) != 16 {
 		t.Fatal("process rankings were truncated")
 	}
-	for _, g := range result["groups_memory"].([]row) {
+	for _, g := range result["groups"].([]row) {
 		if g["group_kind"] == "service" && len(g["member_pids"].([]int)) != 125 {
 			t.Fatal("group members were truncated")
 		}
@@ -178,6 +180,15 @@ func TestCompleteRankingsAndStatParsing(t *testing.T) {
 	if cpusetCount("0-3,8,10-11") != 7 || cpusetCount("") != 0 {
 		t.Fatal("invalid CPU set count")
 	}
+}
+
+// baseline converts process rows into the counters a previous run would save.
+func baseline(items map[int]process) map[int]ticked {
+	result := map[int]ticked{}
+	for pid, p := range items {
+		result[pid] = ticked{Start: p.Start, Ticks: p.Ticks}
+	}
+	return result
 }
 
 func queryResult(body string) queryFunc {
@@ -253,7 +264,7 @@ func TestWorkflowAndTailscaleAllowlist(t *testing.T) {
 }
 
 func TestDatabaseMetricsReadOnlyAndFailure(t *testing.T) {
-	item := Database{Name: "Database", Service: "example", ServiceFile: "/private/service", LimitBytes: 200000000}
+	item := Database{Name: "Database", Kind: "postgres", Service: "example", ServiceFile: "/private/service", LimitBytes: 200000000}
 	s := sampler{query: func(ctx context.Context, args []string, timeout time.Duration, env map[string]string) ([]byte, error) {
 		if !strings.Contains(env["PGOPTIONS"], "default_transaction_read_only=on") || !strings.Contains(env["PGOPTIONS"], "statement_timeout=5000") || env["PGCONNECT_TIMEOUT"] != "5" {
 			t.Fatal("database query must have read-only transaction and timeouts")
@@ -263,7 +274,8 @@ func TestDatabaseMetricsReadOnlyAndFailure(t *testing.T) {
 		}
 		return []byte(`{"bytes":170000000,"connections":3,"tls":true,"password":"private-sentinel"}`), nil
 	}}
-	result := s.databases(context.Background(), []Database{item})[0]
+	now := time.Now()
+	result := s.databases(context.Background(), []Database{item}, nil, now, 300)[0]
 	if result["status"] != "warning" || result["used_percent"] != float64(85) || result["available_bytes"] != int64(30000000) {
 		t.Fatalf("invalid database metrics: %v", result)
 	}
@@ -271,10 +283,24 @@ func TestDatabaseMetricsReadOnlyAndFailure(t *testing.T) {
 	if strings.Contains(string(body), "private-sentinel") {
 		t.Fatal("database leaked unknown fields")
 	}
+	// Within the remote interval the previous observation is reused; a remote
+	// database is not queried on every sample.
+	cached := []row{{}}
+	_ = json.Unmarshal(body, &cached[0])
 	s.query = queryFailure
-	result = s.databases(context.Background(), []Database{item})[0]
-	if result["status"] != "unknown" || result["bytes"] != nil {
-		t.Fatal("failed database reported zero usage")
+	if reused := s.databases(context.Background(), []Database{item}, cached, now.Add(time.Minute), 300)[0]; reused["status"] != "warning" {
+		t.Fatal("fresh database observation was not reused")
+	}
+	changed := item
+	changed.LimitBytes = 1
+	for _, tc := range []struct {
+		item Database
+		at   time.Time
+	}{{item, now.Add(6 * time.Minute)}, {changed, now.Add(time.Minute)}, {item, now.Add(-time.Hour)}} {
+		result = s.databases(context.Background(), []Database{tc.item}, cached, tc.at, 300)[0]
+		if result["status"] != "unknown" || result["bytes"] != nil {
+			t.Fatal("expired, reconfigured or future-dated observation must be refreshed, and failure is never zero usage")
+		}
 	}
 }
 
@@ -308,7 +334,7 @@ func TestTunnelMetricsAndReadiness(t *testing.T) {
 			defer server.Close()
 			_, port, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
 			n, _ := strconv.Atoi(port)
-			item := Tunnel{Name: "Example", MetricsPort: n}
+			item := Tunnel{Name: "Example", MetricsPort: n, ExpectedConnections: 4}
 			result := collectTunnels(context.Background(), []Tunnel{item})[0]
 			if result["status"] != tc.want {
 				t.Fatalf("got %s, want %s", result["status"], tc.want)
@@ -322,11 +348,12 @@ func TestTunnelMetricsAndReadiness(t *testing.T) {
 
 func TestAtomicSnapshotsHistoryAndLock(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "snapshot.json")
-	if err := atomicJSON(path, row{"generation": 1}, 0640); err != nil {
+	cfg := &config.Config{Collector: config.Collector{DataDir: dir, SampleIntervalSeconds: 60}}
+	path := cfg.Collector.SnapshotFile()
+	if err := atomicJSON(path, row{"generation": 1}, 0640, true); err != nil {
 		t.Fatal(err)
 	}
-	if atomicJSON(path, row{"value": math.NaN()}, 0600) == nil {
+	if atomicJSON(path, row{"value": math.NaN()}, 0600, true) == nil {
 		t.Fatal("invalid JSON committed")
 	}
 	body, err := os.ReadFile(path)
@@ -337,6 +364,13 @@ func TestAtomicSnapshotsHistoryAndLock(t *testing.T) {
 	if stat.Mode().Perm() != 0640 {
 		t.Fatal("snapshot permissions changed")
 	}
+	// A file left by an interrupted run is replaced, not accumulated.
+	if err := os.WriteFile(path+".tmp", []byte("interrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicJSON(path, row{"generation": 1}, 0640, false); err != nil {
+		t.Fatal(err)
+	}
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 1 {
 		t.Fatal("temporary file leaked")
@@ -346,8 +380,7 @@ func TestAtomicSnapshotsHistoryAndLock(t *testing.T) {
 	if len(history) != 2 {
 		t.Fatal("history retained old/future samples")
 	}
-	cfg := &Config{SnapshotFile: path, StateFile: filepath.Join(dir, "state.json"), SampleInterval: 60, DirectoryInterval: 900, GitHubInterval: 300}
-	lock, err := os.OpenFile(cfg.StateFile+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(cfg.Collector.LockFile(), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,6 +394,9 @@ func TestAtomicSnapshotsHistoryAndLock(t *testing.T) {
 	}
 	if body, _ := os.ReadFile(path); string(body) != "{\"generation\":1}\n" {
 		t.Fatal("concurrent collector changed snapshot")
+	}
+	if Run(context.Background(), &config.Config{}) == nil {
+		t.Fatal("collection without a data directory must fail")
 	}
 }
 

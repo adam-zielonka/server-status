@@ -56,7 +56,7 @@ export function SoftwarePage({ snapshot, now }: { snapshot?: TelemetrySnapshot; 
       {!software ? (
         <EmptyState
           title="Software monitoring is not configured"
-          description="Enable software checks in the private collector configuration."
+          description="Enable APT updates or add tools in Settings."
         />
       ) : (
         <>

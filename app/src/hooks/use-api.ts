@@ -17,14 +17,14 @@ export function useMetricSourceErrors(): number {
   return useSyncExternalStore(subscribe, count, count)
 }
 
-export function useApi<K extends Endpoint>(endpoint: K, enabled = true) {
+export function useApi<K extends Endpoint>(endpoint: K, enabled = true, interval = 30000) {
   const { session, signOut } = useAuth()
   const query = useQuery({
     queryKey: ['metrics', endpoint],
     queryFn: ({ signal }) => fetchEndpoint(endpoint, session?.token || '', signal),
     enabled: Boolean(session) && enabled,
-    refetchInterval: 30000,
-    staleTime: 15000,
+    refetchInterval: interval,
+    staleTime: interval / 2,
     retry: (count, error) => !(error instanceof ApiError && error.status === 401) && count < 1,
   })
   useEffect(() => {

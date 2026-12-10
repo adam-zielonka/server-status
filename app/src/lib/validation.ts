@@ -19,7 +19,10 @@ function timestamp(value: unknown): value is string {
     calendar.getUTCDate() === day
   )
 }
+const boolean = (value: unknown): value is boolean => typeof value === 'boolean'
 const strings = (value: unknown): boolean => Array.isArray(value) && value.every(string)
+const oneOf = (value: unknown, allowed: string[]): boolean =>
+  string(value) && allowed.includes(value)
 const array = (value: unknown, valid: (row: Record<string, unknown>) => boolean): boolean =>
   Array.isArray(value) &&
   value.every(
@@ -40,15 +43,33 @@ const numbers = (value: Record<string, unknown>, names: string[]): boolean =>
 const text = (value: Record<string, unknown>, names: string[]): boolean =>
   fields(value, names, string)
 
+// One recorded resource sample: the current reading in a snapshot and every
+// row of the separately served history.
+const historyPoint = (row: Record<string, unknown>): boolean =>
+  timestamp(row.at) &&
+  fields(
+    row,
+    ['cpu_percent', 'memory_percent', 'disk_percent'],
+    (field) => field === null || number(field),
+  ) &&
+  fields(row, ['memory_bytes', 'disk_used_bytes'], (field) => optional(field, number)) &&
+  optional(row.cpu_capacity_cores, (value) => number(value) && value > 0) &&
+  optional(
+    row.directory_bytes,
+    (directories) => record(directories) && Object.values(directories).every(number),
+  )
+
 function validTelemetry(value: Record<string, unknown>): boolean {
   if (value.enabled === false) return true
   if (
     value.enabled !== true ||
-    value.schema_version !== 1 ||
+    value.schema_version !== 2 ||
     !timestamp(value.collected_at) ||
-    !optional(value.sample_at, timestamp) ||
     !number(value.sample_interval_seconds) ||
-    value.sample_interval_seconds <= 0
+    value.sample_interval_seconds <= 0 ||
+    !optional(value.config_error, string) ||
+    !record(value.resources) ||
+    !historyPoint(value.resources)
   )
     return false
   const c = value.container
@@ -78,9 +99,9 @@ function validTelemetry(value: Record<string, unknown>): boolean {
     return false
   if (
     !record(p) ||
-    !number(p.sample_seconds) ||
+    !optional(p.sample_seconds, number) ||
     !string(p.cpu_basis) ||
-    !fields(p, ['top_cpu', 'top_memory', 'groups_cpu', 'groups_memory'], (rows) =>
+    !fields(p, ['items', 'groups'], (rows) =>
       array(
         rows,
         (row) =>
@@ -111,14 +132,6 @@ function validTelemetry(value: Record<string, unknown>): boolean {
   )
     return false
   return (
-    optional(
-      value.cpu_capacity,
-      (peak) =>
-        record(peak) &&
-        number(peak.peak_cores) &&
-        peak.peak_cores >= 0 &&
-        optional(peak.observed_since, timestamp),
-    ) &&
     array(
       value.services,
       (row) =>
@@ -148,23 +161,6 @@ function validTelemetry(value: Record<string, unknown>): boolean {
           row,
           ['last_run_at', 'completed_at', 'last_success_at', 'next_run_at', 'checked_at'],
           (field) => optional(field, timestamp),
-        ),
-    ) &&
-    array(
-      value.history,
-      (row) =>
-        timestamp(row.at) &&
-        fields(
-          row,
-          ['cpu_percent', 'memory_percent', 'disk_percent'],
-          (field) => field === null || number(field),
-        ) &&
-        fields(row, ['memory_bytes', 'disk_used_bytes'], (field) => optional(field, number)) &&
-        optional(row.cpu_usage_cores, (value) => number(value) && value >= 0) &&
-        optional(row.cpu_capacity_cores, (value) => number(value) && value > 0) &&
-        optional(
-          row.directory_bytes,
-          (directories) => record(directories) && Object.values(directories).every(number),
         ),
     ) &&
     optional(
@@ -276,6 +272,82 @@ function validTelemetry(value: Record<string, unknown>): boolean {
   )
 }
 
+const optionalText = (value: Record<string, unknown>, names: string[]): boolean =>
+  fields(value, names, (field) => optional(field, string))
+
+function validMonitoring(m: unknown): boolean {
+  return (
+    record(m) &&
+    record(m.ports) &&
+    strings(m.ports.hosts) &&
+    array(m.ports.services, (row) => string(row.name) && number(row.port)) &&
+    record(m.intervals) &&
+    numbers(m.intervals, ['directories_seconds', 'remote_seconds', 'software_seconds']) &&
+    optional(m.cpu_capacity_cores, number) &&
+    boolean(m.tailscale) &&
+    array(m.services, (row) => text(row, ['name', 'unit']) && optionalText(row, ['user'])) &&
+    array(m.directories, (row) => text(row, ['name', 'path'])) &&
+    array(
+      m.tasks,
+      (row) =>
+        string(row.name) &&
+        oneOf(row.kind, ['systemd', 'github']) &&
+        number(row.max_age_seconds) &&
+        optionalText(row, ['category', 'unit', 'user', 'timer', 'repository', 'workflow']),
+    ) &&
+    array(
+      m.databases,
+      (row) =>
+        string(row.name) &&
+        oneOf(row.kind, ['postgres', 'mysql', 'mariadb']) &&
+        number(row.limit_bytes) &&
+        optionalText(row, ['service', 'service_file', 'config_file']),
+    ) &&
+    array(
+      m.tunnels,
+      (row) =>
+        string(row.name) &&
+        strings(row.hostnames) &&
+        numbers(row, ['metrics_port', 'expected_connections']),
+    ) &&
+    array(
+      m.backup_stores,
+      (row) => text(row, ['name', 'status_file']) && number(row.max_age_seconds),
+    ) &&
+    record(m.software) &&
+    boolean(m.software.apt) &&
+    array(
+      m.software.tools,
+      (row) =>
+        string(row.name) &&
+        oneOf(row.kind, ['npm', 'github', 'node', 'go', 'apt', 'manual']) &&
+        optionalText(row, ['command', 'package', 'repository', 'channel']) &&
+        optional(row.version_command, (field) => oneOf(field, ['', 'version'])),
+    )
+  )
+}
+
+function validConfig(value: unknown): boolean {
+  return (
+    record(value) &&
+    boolean(value.editable) &&
+    oneOf(value.source, ['file', 'panel']) &&
+    optional(value.updated_at, timestamp) &&
+    optional(value.error, string) &&
+    validMonitoring(value.monitoring) &&
+    record(value.server) &&
+    string(value.server.listen) &&
+    number(value.server.session_ttl_seconds) &&
+    strings(value.server.users) &&
+    record(value.collector) &&
+    boolean(value.collector.enabled) &&
+    text(value.collector, ['data_dir', 'github_config_dir']) &&
+    number(value.collector.sample_interval_seconds) &&
+    record(value.collector.commands) &&
+    Object.values(value.collector.commands).every(string)
+  )
+}
+
 // Validate at the network boundary so malformed snapshots become recoverable
 // source errors instead of exceptions that take down the entire dashboard.
 export function validEndpoint(endpoint: Endpoint, value: unknown): boolean {
@@ -284,6 +356,10 @@ export function validEndpoint(endpoint: Endpoint, value: unknown): boolean {
       return value === 'ok'
     case 'telemetry':
       return record(value) && validTelemetry(value)
+    case 'history':
+      return array(value, historyPoint)
+    case 'config':
+      return validConfig(value)
     case 'system':
       return (
         record(value) &&

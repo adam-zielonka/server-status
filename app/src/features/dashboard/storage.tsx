@@ -235,7 +235,7 @@ export function StoragePage({ snapshot, now }: { snapshot?: TelemetrySnapshot; n
         ) : (
           <EmptyState
             title="No directories configured"
-            description="Add directory labels and paths to the private collector configuration to track disk growth."
+            description="Add directories in Settings to track disk growth."
           />
         )}
       </TelemetryCard>

@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"sort"
+	"status/config"
 	"strconv"
 	"strings"
 	"time"
@@ -19,18 +20,13 @@ import (
 
 const properties = "Id,LoadState,ActiveState,SubState,Result,NRestarts,ExecMainStatus,ActiveEnterTimestampMonotonic,ExecMainStartTimestamp,ExecMainExitTimestamp,LastTriggerUSec,NextElapseUSecRealtime"
 
-func (s sampler) systemdProperties(ctx context.Context, item Unit, timer string) (map[string]string, error) {
-	unit := item.Unit
-	if timer != "" {
-		unit = timer
-	}
-	if !unitPattern.MatchString(unit) || item.User != "" && !userPattern.MatchString(item.User) {
-		return nil, errQuery
-	}
-	args := []string{"/usr/bin/systemctl"}
+// systemctlShow reads the fixed property list for units of one service
+// manager: the system manager, or a user's when user is set.
+func (s sampler) systemctlShow(ctx context.Context, owner string, units []string) ([]byte, error) {
+	args := []string{s.command("systemctl")}
 	env := map[string]string{"LC_ALL": "C", "TZ": "UTC"}
-	if item.User != "" {
-		account, err := user.Lookup(item.User)
+	if owner != "" {
+		account, err := user.Lookup(owner)
 		if err != nil {
 			return nil, errQuery
 		}
@@ -38,19 +34,85 @@ func (s sampler) systemdProperties(ctx context.Context, item Unit, timer string)
 		env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + env["XDG_RUNTIME_DIR"] + "/bus"
 		args = append(args, "--user")
 		if account.Uid != strconv.Itoa(os.Geteuid()) {
-			args = append([]string{"/usr/sbin/runuser", "-u", item.User, "--"}, args...)
+			args = append([]string{s.command("runuser"), "-u", owner, "--"}, args...)
 		}
 	}
-	args = append(args, "show", unit, "--property="+properties)
-	body, err := s.query(ctx, args, 12*time.Second, env)
-	if err != nil {
+	args = append(append(args, "show"), units...)
+	return s.query(ctx, append(args, "--property="+properties), 12*time.Second, env)
+}
+
+func validUnitQuery(owner, unit string) bool {
+	return config.ValidUnitName(unit) && (owner == "" || config.ValidUserName(owner))
+}
+
+// systemdUnits reads every configured unit with one systemctl call per service
+// manager instead of one per unit; starting those processes was most of a
+// run's CPU time. systemctl prints one block per unit, in argument order. If a
+// call fails or its output does not match, the affected units are simply
+// absent and are queried one by one, which keeps failures isolated per unit.
+func (s sampler) systemdUnits(ctx context.Context, services []Unit, tasks []Job) map[[2]string]map[string]string {
+	managers := map[string][]string{}
+	seen := map[[2]string]bool{}
+	add := func(owner, unit string) {
+		if key := [2]string{owner, unit}; validUnitQuery(owner, unit) && !seen[key] {
+			seen[key] = true
+			managers[owner] = append(managers[owner], unit)
+		}
+	}
+	for _, item := range services {
+		add(item.User, item.Unit)
+	}
+	for _, item := range tasks {
+		if item.Kind == "systemd" {
+			add(item.User, item.Unit.Unit)
+			if item.Timer != "" {
+				add(item.User, item.Timer)
+			}
+		}
+	}
+	result := map[[2]string]map[string]string{}
+	for owner, units := range managers {
+		if len(units) < 2 {
+			continue
+		}
+		body, err := s.systemctlShow(ctx, owner, units)
+		blocks := strings.Split(strings.Trim(string(body), "\n"), "\n\n")
+		if err != nil || len(blocks) != len(units) {
+			continue
+		}
+		for i, block := range blocks {
+			result[[2]string{owner, units[i]}] = keyValues(block, "=")
+		}
+	}
+	return result
+}
+
+func (s sampler) systemdProperties(ctx context.Context, item Unit, timer string) (map[string]string, error) {
+	unit := item.Unit
+	if timer != "" {
+		unit = timer
+	}
+	if !validUnitQuery(item.User, unit) {
 		return nil, errQuery
 	}
-	props := keyValues(string(body), "=")
+	props, known := s.systemd[[2]string{item.User, unit}]
+	if !known {
+		body, err := s.systemctlShow(ctx, item.User, []string{unit})
+		if err != nil {
+			return nil, errQuery
+		}
+		props = keyValues(string(body), "=")
+	}
 	if props["LoadState"] != "loaded" {
 		return nil, errQuery
 	}
 	return props, nil
+}
+
+// fresh reports whether a cached observation is still inside its interval.
+func fresh(at any, now time.Time, intervalSeconds int) bool {
+	checked := timestamp(at)
+	return !checked.IsZero() && !checked.After(now) && now.Sub(checked) < time.Duration(intervalSeconds)*time.Second
 }
 
 func bootSeconds() (float64, error) {
@@ -124,12 +186,12 @@ func (s sampler) directories(ctx context.Context, items []Directory, previous []
 	result := []row{}
 	for _, item := range items {
 		old := known[item.Name]
-		if at := timestamp(old["collected_at"]); !at.IsZero() && now.Sub(at) < time.Duration(interval)*time.Second {
+		if fresh(old["collected_at"], now, interval) {
 			result = append(result, old)
 			continue
 		}
 		entry := row{"name": item.Name, "bytes": old["bytes"], "collected_at": old["collected_at"]}
-		body, err := s.query(ctx, []string{"/usr/bin/du", "-sx", "-B1", "--", item.Path}, 20*time.Second, nil)
+		body, err := s.query(ctx, []string{s.command("du"), "-sx", "-B1", "--", item.Path}, 20*time.Second, nil)
 		fields := strings.Fields(string(body))
 		var size int64
 		if err == nil && len(fields) > 0 {
@@ -148,7 +210,7 @@ func (s sampler) directories(ctx context.Context, items []Directory, previous []
 }
 
 func (s sampler) systemdJob(ctx context.Context, item Job, old row) row {
-	entry := row{"name": item.Name, "kind": "systemd", "category": item.category(), "status": "unknown", "last_success_at": old["last_success_at"], "max_age_seconds": item.maxAge()}
+	entry := row{"name": item.Name, "kind": "systemd", "category": item.Category, "status": "unknown", "last_success_at": old["last_success_at"], "max_age_seconds": item.MaxAgeSeconds}
 	// systemd execution timestamps are volatile across host/manager restarts
 	// and unit garbage collection. Keep the durable observation in the snapshot.
 	for _, key := range []string{"last_run_at", "completed_at", "last_error"} {
@@ -227,12 +289,18 @@ type workflowRun struct {
 }
 
 func (s sampler) githubJob(ctx context.Context, item Job, old row, now time.Time, interval int) row {
-	if at := timestamp(old["checked_at"]); !at.IsZero() && now.Sub(at) < time.Duration(interval)*time.Second {
+	if fresh(old["checked_at"], now, interval) {
+		// Settings changed in the panel apply without waiting for the next check.
+		old["category"], old["max_age_seconds"] = item.Category, item.MaxAgeSeconds
 		return old
 	}
-	entry := row{"name": item.Name, "kind": "github", "category": item.category(), "status": "unknown", "last_success_at": old["last_success_at"], "max_age_seconds": item.maxAge(), "checked_at": iso(now)}
-	args := []string{"/usr/bin/gh", "run", "list", "--repo", item.Repository, "--workflow", item.Workflow, "--json", "status,conclusion,createdAt,updatedAt,url"}
+	entry := row{"name": item.Name, "kind": "github", "category": item.Category, "status": "unknown", "last_success_at": old["last_success_at"], "max_age_seconds": item.MaxAgeSeconds, "checked_at": iso(now)}
+	args := []string{s.command("gh"), "run", "list", "--repo", item.Repository, "--workflow", item.Workflow, "--json", "status,conclusion,createdAt,updatedAt,url"}
 	env := map[string]string{"GH_PROMPT_DISABLED": "1", "LC_ALL": "C"}
+	// Without a configured directory gh keeps the invoking account's defaults.
+	if s.githubConfigDir != "" {
+		env["GH_CONFIG_DIR"] = s.githubConfigDir
+	}
 	get := func(extra ...string) ([]workflowRun, error) {
 		body, err := s.query(ctx, append(append([]string{}, args...), extra...), 20*time.Second, env)
 		var runs []workflowRun
@@ -294,9 +362,16 @@ func (s sampler) githubJob(ctx context.Context, item Job, old row, now time.Time
 
 const databaseQuery = "SELECT json_build_object('bytes', pg_database_size(current_database()), 'connections', (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()), 'tls', COALESCE((SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()), false))"
 
-func (s sampler) databases(ctx context.Context, items []Database) []row {
+// Remote databases are queried at the remote interval, not on every sample:
+// each check opens a TLS session and would keep serverless databases awake.
+func (s sampler) databases(ctx context.Context, items []Database, previous []row, now time.Time, interval int) []row {
+	known := byName(previous, "name")
 	result := []row{}
 	for _, item := range items {
+		if old := known[item.Name]; fresh(old["checked_at"], now, interval) && numeric(old["limit_bytes"]) == float64(item.LimitBytes) {
+			result = append(result, old)
+			continue
+		}
 		entry := row{"name": item.Name, "status": "unknown", "checked_at": iso(time.Now()), "limit_bytes": item.LimitBytes}
 		start := time.Now()
 		data, err := s.databaseMetrics(ctx, item)
@@ -327,12 +402,12 @@ type databaseMetrics struct {
 }
 
 func (s sampler) databaseMetrics(ctx context.Context, item Database) (databaseMetrics, error) {
-	switch item.kind() {
+	switch item.Kind {
 	case "mysql", "mariadb":
-		return collectMySQL(ctx, item.MySQLConfigFile)
+		return collectMySQL(ctx, item.ConfigFile)
 	case "postgres":
 		env := map[string]string{"PGSERVICEFILE": item.ServiceFile, "PGCONNECT_TIMEOUT": "5", "PGOPTIONS": "-c default_transaction_read_only=on -c statement_timeout=5000"}
-		body, err := s.query(ctx, []string{"/usr/bin/psql", "--no-psqlrc", "--no-password", "--dbname=service=" + item.Service, "-At", "-c", databaseQuery}, 12*time.Second, env)
+		body, err := s.query(ctx, []string{s.command("psql"), "--no-psqlrc", "--no-password", "--dbname=service=" + item.Service, "-At", "-c", databaseQuery}, 12*time.Second, env)
 		var data databaseMetrics
 		if err != nil || json.Unmarshal(body, &data) != nil {
 			return databaseMetrics{}, errQuery
@@ -345,7 +420,7 @@ func (s sampler) databaseMetrics(ctx context.Context, item Database) (databaseMe
 
 func (s sampler) tailscale(ctx context.Context) row {
 	unknown := row{"state": "unknown", "online": false, "error": "Tailscale state is unavailable"}
-	body, err := s.query(ctx, []string{"/usr/bin/tailscale", "status", "--json"}, 12*time.Second, nil)
+	body, err := s.query(ctx, []string{s.command("tailscale"), "status", "--json", "--peers=false"}, 12*time.Second, nil)
 	var status struct {
 		BackendState string
 		TailscaleIPs []string
@@ -357,7 +432,7 @@ func (s sampler) tailscale(ctx context.Context) row {
 	if err != nil || json.Unmarshal(body, &status) != nil {
 		return unknown
 	}
-	body, err = s.query(ctx, []string{"/usr/bin/tailscale", "serve", "status", "--json"}, 12*time.Second, nil)
+	body, err = s.query(ctx, []string{s.command("tailscale"), "serve", "status", "--json"}, 12*time.Second, nil)
 	var serve struct {
 		Web         map[string]struct{ Handlers map[string]json.RawMessage }
 		AllowFunnel map[string]bool
@@ -497,7 +572,7 @@ func (s sampler) container(ctx context.Context, ticks float64) (row, error) {
 		return nil, err
 	}
 	virt := "none or undetected"
-	if body, err := s.query(ctx, []string{"/usr/bin/systemd-detect-virt"}, 3*time.Second, nil); err == nil {
+	if body, err := s.query(ctx, []string{s.command("systemd-detect-virt")}, 3*time.Second, nil); err == nil {
 		virt = strings.TrimSpace(string(body))
 	}
 	return row{"virtualization": virt, "cpu_count": cpus, "cpuset": cpuset, "cpu_quota_cores": quota, "effective_cpu_cores": effective, "memory_limit_bytes": optionalInt(filepath.Join(root, "memory.max")), "visible_memory_bytes": visible, "memory_current_bytes": current, "memory_working_set_bytes": working, "container_uptime_seconds": max(0, int(boot-float64(init.Start)/ticks)), "host_uptime_seconds": int(boot), "limit_scope": "Visible cgroup subtree; limits imposed by ancestors may be hidden"}, nil

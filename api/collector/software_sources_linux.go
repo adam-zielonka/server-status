@@ -116,7 +116,7 @@ func (s sampler) linkAPTSources(ctx context.Context, tools []row, cfg []Software
 		entries[name] = append(entries[name], update)
 		versions[name] = text(update["available_version"])
 	}
-	args := []string{"/usr/bin/apt-cache", "policy"}
+	args := []string{s.command("apt-cache"), "policy"}
 	for name, version := range versions {
 		if version != "" && aptPackageName.MatchString(name) {
 			args = append(args, name)
@@ -126,7 +126,7 @@ func (s sampler) linkAPTSources(ctx context.Context, tools []row, cfg []Software
 		return
 	}
 	env := map[string]string{"LC_ALL": "C"}
-	indexes, err := s.query(ctx, []string{"/usr/bin/apt-cache", "policy"}, 5*time.Second, env)
+	indexes, err := s.query(ctx, []string{s.command("apt-cache"), "policy"}, 5*time.Second, env)
 	if err != nil {
 		return
 	}

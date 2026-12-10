@@ -13,7 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { formatBytes, formatPercent } from '@/lib/format'
+import { formatBytes, formatDuration, formatPercent } from '@/lib/format'
 import type { ProcessInfo, TelemetrySnapshot } from '@/types'
 
 export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
@@ -22,18 +22,20 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
   const [search, setSearch] = useState('')
   const [pageIndex, setPageIndex] = useState(0)
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const allProcesses =
-    sort === 'top_cpu' ? snapshot?.processes.top_cpu : snapshot?.processes.top_memory
-  const byPid = new Map(allProcesses?.map((process) => [process.pid, process]))
+  // The collector sends each process and group once; rank them here.
+  const ranked = (rows: ProcessInfo[] = []) =>
+    [...rows].sort((a, b) =>
+      sort === 'top_cpu'
+        ? (b.cpu_percent || 0) - (a.cpu_percent || 0) || a.pid - b.pid
+        : b.rss_bytes - a.rss_bytes || a.pid - b.pid,
+    )
+  const byPid = new Map(snapshot?.processes.items.map((process) => [process.pid, process]))
   const members = (row: ProcessInfo) =>
-    (row.member_pids || [])
-      .map((pid) => byPid.get(pid))
-      .filter((process): process is ProcessInfo => !!process)
-      .sort((a, b) =>
-        sort === 'top_cpu'
-          ? (b.cpu_percent || 0) - (a.cpu_percent || 0) || a.pid - b.pid
-          : b.rss_bytes - a.rss_bytes || a.pid - b.pid,
-      )
+    ranked(
+      (row.member_pids || [])
+        .map((pid) => byPid.get(pid))
+        .filter((process): process is ProcessInfo => !!process),
+    )
   const matches = (row: ProcessInfo) =>
     `${row.name} ${row.pid} ${row.service || ''} ${row.parent_name || ''} ${row.instance_pid || ''} ${row.instance_name || ''} ${row.browser_instance_pid || ''} ${row.member_pids?.join(' ') || ''}`
       .toLowerCase()
@@ -46,15 +48,8 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
       return next
     })
   const grouped = view === 'instances'
-  const source = grouped
-    ? sort === 'top_cpu'
-      ? snapshot?.processes.groups_cpu
-      : snapshot?.processes.groups_memory
-    : sort === 'top_cpu'
-      ? snapshot?.processes.top_cpu
-      : snapshot?.processes.top_memory
-  const rows =
-    source?.filter((row) => matches(row) || (grouped && members(row).some(matches))) || []
+  const source = ranked(grouped ? snapshot?.processes.groups : snapshot?.processes.items)
+  const rows = source.filter((row) => matches(row) || (grouped && members(row).some(matches)))
   const pageSize = 50
   const lastPage = Math.max(0, Math.ceil(rows.length / pageSize) - 1)
   const currentPage = Math.min(pageIndex, lastPage)
@@ -116,8 +111,10 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
               />
             </div>
             <p className="text-[10px] text-muted-foreground">
-              {snapshot.processes.sample_seconds}-second CPU sample · {rows.length} /{' '}
-              {source?.length || 0} {grouped ? 'groups' : 'processes'}
+              {snapshot.processes.sample_seconds == null
+                ? 'Waiting for a second CPU sample'
+                : `CPU averaged over the last ${formatDuration(snapshot.processes.sample_seconds)}`}{' '}
+              · {rows.length} / {source.length} {grouped ? 'groups' : 'processes'}
             </p>
           </div>
           {rows.length ? (
@@ -290,13 +287,13 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
             </nav>
           )}
           <p className="mt-4 border-t pt-3 text-[10px] leading-relaxed text-muted-foreground">
-            Point-in-time usage, refreshed automatically. Service totals include their browser
-            instances. Without a service, browsers join their observed launching application; other
-            processes follow same-executable ancestry. All observed processes and groups are listed,
-            with each process counted once. Expand a group to inspect its members. Summed RSS may
-            count shared memory more than once. Missing ancestors cannot be reconstructed.
-            Incomplete CPU samples show no estimate. Arguments and environment variables are never
-            collected.
+            CPU usage is averaged between collector runs; memory is the latest reading. Service
+            totals include their browser instances. Without a service, browsers join their observed
+            launching application; other processes follow same-executable ancestry. All observed
+            processes and groups are listed, with each process counted once. Expand a group to
+            inspect its members. Summed RSS may count shared memory more than once. Missing
+            ancestors cannot be reconstructed. Incomplete CPU samples show no estimate. Arguments
+            and environment variables are never collected.
           </p>
         </>
       )}

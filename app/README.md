@@ -55,7 +55,7 @@ Build-time options:
 `VITE_*` values are public frontend configuration. Never put credentials,
 private host details, tokens or real monitoring snapshots into these variables,
 source files, fixtures or public demo assets. Keep real API/collector configuration
-outside the checkout. See the [collector privacy guide](../collector/README.md).
+outside the checkout. See the [collector privacy guide](../docs/collector.md).
 
 ## Application structure
 
@@ -66,7 +66,9 @@ outside the checkout. See the [collector privacy guide](../collector/README.md).
   cache and automatic refresh.
 - `src/features/auth/`: sign-in, session validation and logout.
 - `src/features/dashboard/`: overview, services, processes, storage, network,
-  system, software and scheduled tasks.
+  system, software, scheduled tasks and settings.
+- `src/lib/settings.ts`: the data that describes the Settings form; every list of
+  monitored items renders through one editor.
 - `src/components/`: shared shell, cards, tables and status indicators.
 - `src/components/ui/`: locally owned TypeScript shadcn/ui components from the
   official registry. Components use the shared `cn` utility and CSS theme tokens.
@@ -76,6 +78,10 @@ The interface uses one card/table/navigation system throughout, with responsive
 navigation, keyboard-accessible controls and a stored light/dark theme preference.
 The authenticated dashboard and history charts are loaded separately. History charts preserve recording gaps and never synthesize
 missing samples. Metrics refresh every 30 seconds while the dashboard is active.
+The snapshot carries the current resource sample; the 24-hour series comes from
+`/api/history`, requested every minute and only by the views that chart it
+(Overview and Storage). Both use `ETag` revalidation held in memory, so an
+unchanged snapshot costs a 304 without a transfer, parse or re-render.
 Issues link to diagnostic views and are prioritized by severity. Services and
 tasks support search and health filters. Process rankings are paged in groups of
 50; filtering still searches every recorded entry. Browser navigation restores
@@ -83,6 +89,13 @@ views and page focus. Collector loading, failures and disabled integrations have
 distinct states, and stale readings are labeled. Current resource cards fall back
 to basic API readings when their collector samples are old. API data is validated
 before rendering; requests retain a 15-second timeout alongside cancellation.
+
+Settings edits the server's monitoring settings through `/api/config`: what is
+checked, how often, and which registered command a software check uses. The
+server validates every save and its messages are shown beside the affected
+fields. Sign-in, the listener and the programs the collector may run are shown
+read-only; they are managed in the root-owned configuration file. Unsaved edits
+survive a visit to another view. In demo mode, changes stay in the browser tab.
 
 JWT login persists only the username and token, never passwords. Corrupted or
 blocked browser storage is handled. Logout and HTTP 401 clear
@@ -105,13 +118,17 @@ pnpm build
 `pnpm test` runs once; use `pnpm test:watch` during development. Vitest and Testing
 Library cover login/logout, expired sessions, network failures, API validation, navigation, filtering/sorting, disabled collectors,
 theme switching, browser history, actionable issues, pagination, source recovery, task freshness, chart gaps, formatting and synthetic-only demo
-requests. Test fixtures contain example data only.
+requests, conditional requests and the settings form. Test fixtures contain example data only.
 
-Playwright checks all eight views in Chromium at phone, small-phone, landscape
+`node scripts/validate-telemetry.mjs <file> [telemetry|history|config]` checks a
+JSON file against the dashboard's runtime validator and prints only `PASS` or
+`FAIL`; the repository's contract check feeds it collector-generated fixtures.
+
+Playwright checks all nine views in Chromium at phone, small-phone, landscape
 and desktop sizes. It verifies that navigation stays visible after view changes
 and scrolling, avoids page-wide horizontal overflow, and exercises browser
-history, deep links, keyboard focus, theme persistence, sign-out and version
-links. CI installs Chromium and runs these checks against the synthetic demo.
+history, deep links, keyboard focus, theme persistence, sign-out, version links
+and editing, saving and restoring settings. CI installs Chromium and runs these checks against the synthetic demo.
 
 Use `pnpm format` to apply Prettier. Add or update shadcn components using
 `pnpm dlx shadcn@latest add <component>`; review generated changes and keep imports

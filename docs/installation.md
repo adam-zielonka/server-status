@@ -1,13 +1,14 @@
-# Installing Server Status 5.0
+# Installing Server Status
 
 This Linux installation uses the downloaded executable for both the embedded
-frontend/API and the optional collector. It requires systemd with `LoadCredential`
-support; collector metrics also require cgroup v2. Run the following as root on
-the target host. Obtain the matching Linux amd64 or arm64 binary and SHA256SUMS
-from the [release](https://github.com/adam-zielonka/server-status/releases),
-verify the downloaded binary against that release's checksum, and substitute its
-local filename below. Obtain the example configs and units from the same release
-source tree.
+dashboard/API and the optional collector. It requires systemd with
+`LoadCredential` support; collector metrics also require cgroup v2. Run the
+following as root on the target host. Obtain the matching Linux amd64 or arm64
+binary and SHA256SUMS from the
+[release](https://github.com/adam-zielonka/server-status/releases), verify the
+binary against that release's checksum, and substitute its local filename below.
+Obtain the example configuration and units from the same release source tree.
+Upgrading from 5.x? Follow the [migration guide](migration-6.0.md) instead.
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
@@ -17,33 +18,34 @@ id server-status >/dev/null 2>&1 || useradd --system --gid server-status --no-cr
 install -d -o root -g root -m 0755 /opt/server-status
 install -o root -g root -m 0755 ./server-status-linux-amd64 /opt/server-status/server-status
 install -d -o root -g root -m 0700 /etc/server-status
-install -o root -g root -m 0600 api/config.example.json /etc/server-status/config.json
-install -o root -g root -m 0600 collector/config.minimal.json /etc/server-status/collector.json
+install -o root -g root -m 0600 deploy/config.minimal.json /etc/server-status/config.json
 install -d -o root -g server-status -m 2750 /var/lib/server-status
-install -o root -g root -m 0644 deploy/server-status.service /etc/systemd/system/
-install -o root -g root -m 0644 collector/server-status-collector.service collector/server-status-collector.timer /etc/systemd/system/
+install -o root -g root -m 0644 deploy/server-status.service deploy/server-status-collector.service deploy/server-status-collector.timer /etc/systemd/system/
 ```
 
 Check that `sha256sum` actually checked the intended binary, and use the filename
-for your architecture. Edit the private API config before starting: replace the
-example username and password with unique, nonempty credentials; use a unique,
-random signing secret in place of the placeholder. For example, generate one
+for your architecture. Edit `/etc/server-status/config.json` before starting:
+replace the example username and password with unique, nonempty credentials and
+the placeholder with a unique, random signing secret. For example, generate one
 with `openssl rand -hex 32` in a private session and put it directly in the JSON
 without recording or sharing it. Do not echo secrets or pass them as command
-arguments. Set `telemetry_file` to `/var/lib/server-status/telemetry.json` when
-using the collector. Keep the listener on loopback behind an HTTPS proxy.
-Review both configurations and set up any optional sources before enabling their
-units; the minimal collector configuration needs no optional sources and records
-core samples. The longer [collector example](../collector/config.example.json)
-is a catalog, not a ready-to-run configuration.
+arguments. Keep the listener on loopback behind an HTTPS proxy.
 
-Validate the collector and validate the API as its actual service account using
-the same systemd credential delivery as the service. The transient service reads
-the root-only source file through systemd, not through directory traversal by
-the API account:
+The minimal configuration records core samples and needs no optional source.
+[`deploy/config.example.json`](../deploy/config.example.json) is a catalog of
+every section, not a ready-to-run configuration; the
+[configuration reference](configuration.md) explains each field. Most of the
+`monitoring` section can also be edited later on the dashboard's Settings page.
+To run without the collector, remove the `collector` section and do not enable
+the collector units.
+
+Validate the file as root (as the collector reads it) and as the service
+account, using the same systemd credential delivery as the service. The
+transient unit reads the root-only file through systemd, not through directory
+traversal by the service account:
 
 ```sh
-/opt/server-status/server-status config check --collector --config /etc/server-status/collector.json
+/opt/server-status/server-status config check --config /etc/server-status/config.json
 systemd-run --wait --pipe --collect --property=User=server-status --property=Group=server-status --property=LoadCredential=config.json:/etc/server-status/config.json /bin/sh -c 'exec /opt/server-status/server-status config check --config "$CREDENTIALS_DIRECTORY/config.json"'
 systemctl daemon-reload
 systemctl start server-status-collector.service
@@ -53,19 +55,45 @@ systemctl status server-status.service server-status-collector.timer
 journalctl -u server-status-collector.service -n 20 --no-pager
 ```
 
-The collector service creates private `/var/lib/server-status-collector` state;
-its state/history is 0600. The snapshot directory is root-owned, setgid
-`server-status` and 2750; snapshots are 0640. Only the API group can read the
-snapshot, while the API cannot traverse `/etc/server-status` or read collector
-state. Root must own and control installed executables and configuration.
-Systemd supplies a private API config copy through `LoadCredential`. After a
-configuration change, validate and restart the API; restart the collector timer
-or run a sample as appropriate. The API reads host `/proc` metrics and the
-snapshot; the supplied service does not hide `/proc` or grant write access to
-the snapshot. Local process visibility still depends on host `/proc` permissions.
+## Ownership
+
+| Path | Owner and mode | Purpose |
+| --- | --- | --- |
+| `/etc/server-status/config.json` | root, 0600 in a 0700 directory | the only configuration file; the service receives a private copy through `LoadCredential` |
+| `/var/lib/server-status/` | root:server-status, 2750 | collector output; the service group may read the snapshot and history |
+| `/var/lib/server-status/state.json` | root, 0600 | collector counters, not readable by the service |
+| `/var/lib/server-status/panel/` | server-status, 0700 | settings saved in the dashboard; created by the service unit |
+
+Root must own and control the executable, the configuration and every program
+listed in `collector.commands`. The service account can write only the panel
+directory; the collector validates what it finds there on every run and falls
+back to the file's `monitoring` section if it is not acceptable. See
+[who may change what](configuration.md#who-may-change-what).
+
+## Settings page
+
+The dashboard's Settings page can save changes when two things are true: the
+configuration has a `collector.data_dir`, and the service account can write the
+`panel` directory inside it. The supplied `server-status.service` creates that
+directory through `StateDirectory=server-status/panel`. With another service
+manager, create it yourself, owned by the service account with mode 0700, and
+leave the data directory itself owned by the collector's account. Otherwise the
+page is read-only and shows the configuration in force.
+
+To turn the panel off, keep `/var/lib/server-status/panel` unwritable for the
+service account (for example owned by root). To discard what was saved there,
+use "Restore file configuration" on the page or delete
+`panel/monitoring.json`; the file's `monitoring` section applies again.
+
+After changing `server` or `collector` in the file, validate and restart the
+service. Changes to `monitoring` in the file are picked up by the collector on
+its next run and by the service after a restart, unless settings saved in the
+dashboard replace that section. The service reads host `/proc` metrics, the
+snapshot and the history; the supplied unit does not hide `/proc`. Local
+process visibility still depends on host `/proc` permissions.
 
 Configure an HTTPS reverse proxy to forward all paths to the loopback listener.
 For separately hosted static assets, serve them and proxy `/api/` under the same
 browser origin. `VITE_API_URL` alone does not enable cross-origin requests; the
-API does not provide CORS. See [API contract](api-contract.md),
-[collector guide](../collector/README.md), and [migration](migration-5.0.md).
+API does not provide CORS. See the [API contract](api-contract.md) and the
+[collector guide](collector.md).

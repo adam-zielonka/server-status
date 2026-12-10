@@ -4,15 +4,16 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"status/config"
-	"status/utils"
+	"status/respond"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -35,7 +36,7 @@ type Auth struct {
 	Token string `json:"token"`
 }
 
-// RateLimiter implements a simple token bucket rate limiter per IP
+// RateLimiter is a fixed-window attempt counter per direct peer address.
 type RateLimiter struct {
 	mu          sync.Mutex
 	attempts    map[string]*rateLimitEntry
@@ -59,20 +60,18 @@ func (rl *RateLimiter) Allow(ip string) bool {
 	defer rl.mu.Unlock()
 
 	now := time.Now()
+	// Expired buckets are dropped as the table grows; no background task.
+	if len(rl.attempts) >= 1024 {
+		rl.removeExpired(now)
+	}
 	entry, exists := rl.attempts[ip]
-
 	if !exists || now.After(entry.resetTime) {
-		rl.attempts[ip] = &rateLimitEntry{
-			count:     1,
-			resetTime: now.Add(rl.window),
-		}
+		rl.attempts[ip] = &rateLimitEntry{count: 1, resetTime: now.Add(rl.window)}
 		return true
 	}
-
 	if entry.count >= rl.maxAttempts {
 		return false
 	}
-
 	entry.count++
 	return true
 }
@@ -80,8 +79,10 @@ func (rl *RateLimiter) Allow(ip string) bool {
 func (rl *RateLimiter) Cleanup() {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	rl.removeExpired(time.Now())
+}
 
-	now := time.Now()
+func (rl *RateLimiter) removeExpired(now time.Time) {
 	for ip, entry := range rl.attempts {
 		if now.After(entry.resetTime) {
 			delete(rl.attempts, ip)
@@ -89,140 +90,68 @@ func (rl *RateLimiter) Cleanup() {
 	}
 }
 
-func init() {
-	// Clean up expired entries every 5 minutes
-	go func(rl *RateLimiter) {
-		ticker := time.NewTicker(5 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			rl.Cleanup()
+// configured holds the credentials read from the root-owned file at startup.
+var configured atomic.Pointer[config.Server]
+
+// Configure installs the sign-in settings used by all handlers.
+func Configure(server config.Server) {
+	server.Users = slices.Clone(server.Users)
+	configured.Store(&server)
+}
+
+func current() config.Server {
+	if server := configured.Load(); server != nil {
+		return *server
+	}
+	return config.Server{}
+}
+
+// Require rejects requests without a valid session before calling next.
+func Require(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || ValidateToken(token) != nil {
+			respond.Errors(w, http.StatusUnauthorized, "Not authenticated")
+			return
 		}
-	}(limiter)
+		next.ServeHTTP(w, r)
+	})
 }
 
 func Wrapper[T any](f func() (T, error)) http.HandlerFunc {
 	return WrapperContext(func(context.Context) (T, error) { return f() })
 }
 
+// WrapperContext serves an authenticated source as a JSON envelope.
 func WrapperContext[T any](f func(context.Context) (T, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		authHeader := r.Header.Get("Authorization")
-		if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
-			w.WriteHeader(http.StatusUnauthorized)
-			response := utils.Response{
-				Errors: []string{"Not authenticated"},
-			}
-			fmt.Fprintf(w, "%s", utils.ToJSON(response))
-			return
-		}
-		token := authHeader[len("Bearer "):]
-
-		if err := ValidateToken(token); err != nil {
-			w.WriteHeader(http.StatusUnauthorized)
-			response := utils.Response{
-				Errors: []string{"Not authenticated"},
-			}
-			fmt.Fprintf(w, "%s", utils.ToJSON(response))
-			return
-		}
-
+	return Require(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, err := f(r.Context())
-
 		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			response := utils.Response{
-				Errors: []string{err.Error()},
-			}
-			fmt.Fprintf(w, "%s", utils.ToJSON(response))
+			respond.Errors(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-
-		response := utils.Response{
-			Data:   data,
-			Errors: []string{},
-		}
-
-		fmt.Fprintf(w, "%s", utils.ToJSON(response))
-	}
+		respond.Data(w, data)
+	})).ServeHTTP
 }
 
+// Handler exchanges HTTP Basic credentials for a session token.
 func Handler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	// Extract client IP for rate limiting
-	clientIP := clientAddress(r)
-
-	// Check rate limit
-	if !limiter.Allow(clientIP) {
-		w.WriteHeader(http.StatusTooManyRequests)
-		response := utils.Response{
-			Errors: []string{"Too many authentication attempts. Please try again later."},
-		}
-		fmt.Fprintf(w, "%s", utils.ToJSON(response))
+	if !limiter.Allow(clientAddress(r)) {
+		respond.Errors(w, http.StatusTooManyRequests, "Too many authentication attempts. Please try again later.")
 		return
 	}
-
-	baseAuth := r.Header.Get("Authorization")
-	if baseAuth == "" || !strings.HasPrefix(baseAuth, "Basic ") {
-		w.WriteHeader(http.StatusUnauthorized)
-		response := utils.Response{
-			Errors: []string{"Invalid authorization header"},
-		}
-		fmt.Fprintf(w, "%s", utils.ToJSON(response))
+	user, pass, ok := r.BasicAuth()
+	server := current()
+	if !ok || server.CheckPassword(user, pass) != nil {
+		respond.Errors(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
-
-	token3 := baseAuth[len("Basic "):]
-	userpass, err := base64.StdEncoding.DecodeString(token3)
+	token, err := issueSession(server, user, time.Now())
 	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		response := utils.Response{
-			Errors: []string{"Invalid base64 encoding"},
-		}
-		fmt.Fprintf(w, "%s", utils.ToJSON(response))
+		respond.Errors(w, http.StatusInternalServerError, "Failed to generate authentication token")
 		return
 	}
-
-	parts := strings.SplitN(string(userpass), ":", 2)
-	if len(parts) != 2 {
-		w.WriteHeader(http.StatusUnauthorized)
-		response := utils.Response{
-			Errors: []string{"Invalid credentials format"},
-		}
-		fmt.Fprintf(w, "%s", utils.ToJSON(response))
-		return
-	}
-
-	user := parts[0]
-	pass := parts[1]
-
-	settings := config.GetAuthSettings()
-	if err := settings.CheckPassword(user, pass); err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		response := utils.Response{
-			Errors: []string{"Invalid credentials"},
-		}
-		fmt.Fprintf(w, "%s", utils.ToJSON(response))
-		return
-	}
-
-	token, err := issueSession(settings, user, time.Now())
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		response := utils.Response{
-			Errors: []string{"Failed to generate authentication token"},
-		}
-		fmt.Fprintf(w, "%s", utils.ToJSON(response))
-		return
-	}
-
-	response := utils.Response{
-		Data:   Auth{Token: token},
-		Errors: []string{},
-	}
-	fmt.Fprintf(w, "%s", utils.ToJSON(response))
+	respond.Data(w, Auth{Token: token})
 }
 
 // Forwarding headers are supplied by the caller unless a trusted proxy strips
@@ -239,12 +168,12 @@ func clientAddress(r *http.Request) string {
 // neither field boundaries nor a password change can reuse another user's key.
 // Looking up the unverified identity selects a key only: callers must verify the
 // signature and all claims before granting access.
-func sessionSigningKey(settings config.ServerAuth, name string) ([]byte, error) {
+func sessionSigningKey(settings config.Server, name string) ([]byte, error) {
 	user, err := settings.FindUser(name)
 	if err != nil || name == "" || settings.Secret == "" {
 		return nil, fmt.Errorf("invalid session identity")
 	}
-	identity, err := json.Marshal([2]string{user.Name, user.Pass})
+	identity, err := json.Marshal([2]string{user.Name, user.Password})
 	if err != nil {
 		return nil, fmt.Errorf("invalid session identity")
 	}
@@ -254,7 +183,7 @@ func sessionSigningKey(settings config.ServerAuth, name string) ([]byte, error) 
 	return mac.Sum(nil), nil
 }
 
-func issueSession(settings config.ServerAuth, name string, now time.Time) (string, error) {
+func issueSession(settings config.Server, name string, now time.Time) (string, error) {
 	key, err := sessionSigningKey(settings, name)
 	if err != nil || settings.SessionTTLSeconds < config.MinSessionTTLSeconds || settings.SessionTTLSeconds > config.MaxSessionTTLSeconds {
 		return "", fmt.Errorf("invalid session settings")
@@ -278,7 +207,7 @@ func ValidateToken(tokenString string) error {
 }
 
 func validateTokenAt(tokenString string, now func() time.Time) error {
-	settings := config.GetAuthSettings()
+	settings := current()
 	claims := &sessionClaims{}
 	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (any, error) {
 		parsed, ok := token.Claims.(*sessionClaims)

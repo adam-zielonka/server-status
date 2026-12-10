@@ -103,17 +103,18 @@ func TestAPTSourcePrivacy(t *testing.T) {
 			t.Fatal(sources)
 		}
 	}
-	// A legacy cache must be enriched on the next collection, even within the interval.
+	// A cache written by an older release is refreshed on the next collection,
+	// even within the interval.
 	s := sampler{query: queryFailure}
 	now := time.Now()
-	cfg := &SoftwareConfig{Tools: []SoftwareTool{{Kind: "npm", Package: "example", Executable: "/example"}}}
-	fresh := s.software(context.Background(), cfg, nil, now)
+	cfg := Software{Tools: []SoftwareTool{{Kind: "npm", Package: "example", Command: "example"}}}
+	fresh := s.software(context.Background(), cfg, 21600, nil, now)
 	body, _ := json.Marshal(fresh)
 	var cached map[string]any
 	_ = json.Unmarshal(body, &cached)
-	cached["config_hash"] = strings.TrimPrefix(text(cached["config_hash"]), "sources-v1:")
+	cached["config_hash"] = "sources-v1:" + strings.TrimPrefix(text(cached["config_hash"]), "v2:")
 	cached["tools"] = []any{}
-	got := s.software(context.Background(), cfg, cached, now.Add(time.Minute)).(row)
+	got := s.software(context.Background(), cfg, 21600, cached, now.Add(time.Minute)).(row)
 	if len(got["tools"].([]row)) != 1 {
 		t.Fatal("legacy cache reused")
 	}

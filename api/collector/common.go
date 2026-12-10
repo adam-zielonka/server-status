@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+const (
+	historyWindow       = 24 * time.Hour
+	historyCompactEvery = time.Hour
+)
+
 // Only explicitly selected fields enter these objects. Command output and
 // configuration objects are never copied wholesale into a snapshot.
 type row map[string]any
@@ -65,22 +70,29 @@ func timeValue(t time.Time) any {
 	}
 	return iso(t)
 }
-func readObject(path string) row {
+
+// readJSON leaves target unchanged when the file is missing, oversized or
+// invalid: a first run and a damaged file both start from empty state.
+func readJSON(path string, target any) {
 	f, err := os.Open(path)
 	if err != nil {
-		return row{}
+		return
 	}
 	defer f.Close()
 	body, err := io.ReadAll(io.LimitReader(f, 8*1024*1024+1))
-	if err != nil || len(body) > 8*1024*1024 {
-		return row{}
+	if err == nil && len(body) <= 8*1024*1024 {
+		json.Unmarshal(body, target)
 	}
+}
+func readObject(path string) row {
 	var value row
-	if json.Unmarshal(body, &value) != nil || value == nil {
+	readJSON(path, &value)
+	if value == nil {
 		return row{}
 	}
 	return value
 }
+
 func byName(items []row, field string) map[string]row {
 	result := map[string]row{}
 	for _, item := range items {
@@ -99,8 +111,8 @@ func keyValues(body, separator string) map[string]string {
 	return result
 }
 
-// Store each point's denominator so calibration changes rescale history once.
-// Legacy points use the allocation from the previous snapshot.
+// Each point stores its denominator, so a calibration change rescales history
+// exactly once. Points without one (written before 5.1) use legacyCapacity.
 func normalizeCPUHistory(history []row, legacyCapacity, capacity float64) []row {
 	for _, point := range history {
 		old := numeric(point["cpu_capacity_cores"])
@@ -124,15 +136,11 @@ func retainHistory(previous []row, point row, now time.Time) []row {
 	result := []row{}
 	for _, p := range previous {
 		t := timestamp(p["at"])
-		if !t.IsZero() && !t.Before(now.Add(-24*time.Hour)) && t.Before(now) {
+		if !t.IsZero() && !t.Before(now.Add(-historyWindow)) && t.Before(now) {
 			result = append(result, p)
 		}
 	}
-	result = append(result, point)
-	if len(result) > 1441 {
-		result = result[len(result)-1441:]
-	}
-	return result
+	return append(result, point)
 }
 
 func finiteNonnegative(value any) (float64, bool) {

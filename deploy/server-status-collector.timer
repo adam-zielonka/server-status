@@ -3,6 +3,7 @@ Description=Refresh Server Status telemetry every minute
 
 [Timer]
 OnBootSec=30s
+# Keep collector.sample_interval_seconds equal to this cadence.
 OnUnitActiveSec=60s
 AccuracySec=5s
 Unit=server-status-collector.service

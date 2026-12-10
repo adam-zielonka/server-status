@@ -6,6 +6,7 @@ config.json
 config.jsonc
 collector.json
 telemetry.json
+history.ndjson
 state.json
 *.local
 *.private.*

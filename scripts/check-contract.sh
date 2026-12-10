@@ -1,10 +1,16 @@
 #!/bin/sh
+# Generate synthetic API payloads with the real Go producers and validate them
+# with the dashboard's runtime validator. No host data is collected.
 set -eu
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 fixture_dir=$(mktemp -d)
 trap 'rm -rf "$fixture_dir"' EXIT HUP INT TERM
 cd "$repo_root/api"
 SERVER_STATUS_CONTRACT_DIR="$fixture_dir" "${GO:-go}" test -count=1 -run '^TestFrontendContractFixtures$' ./collector
-for fixture in "$fixture_dir"/*.json; do
-    "${NODE:-node}" "$repo_root/app/scripts/validate-telemetry.mjs" "$fixture"
+SERVER_STATUS_CONTRACT_DIR="$fixture_dir" "${GO:-go}" test -count=1 -run '^TestSettingsPanelAPI$' .
+validate="$repo_root/app/scripts/validate-telemetry.mjs"
+for fixture in "$fixture_dir"/telemetry-*.json; do
+    "${NODE:-node}" "$validate" "$fixture" telemetry
 done
+"${NODE:-node}" "$validate" "$fixture_dir/history.json" history
+"${NODE:-node}" "$validate" "$fixture_dir/config.json" config

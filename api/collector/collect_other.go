@@ -5,8 +5,10 @@ package collector
 import (
 	"context"
 	"errors"
+
+	"status/config"
 )
 
-func Run(context.Context, *Config) error {
+func Run(context.Context, *config.Config) error {
 	return errors.New("collect requires Linux with /proc and cgroup v2")
 }

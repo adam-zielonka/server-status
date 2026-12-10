@@ -13,13 +13,25 @@ import (
 // CI passes these to the frontend validator without collecting from its host.
 func TestFrontendContractFixtures(t *testing.T) {
 	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	export := func(name string, value any) {
+		t.Helper()
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dir := os.Getenv("SERVER_STATUS_CONTRACT_DIR"); dir != "" {
+			if err := os.WriteFile(filepath.Join(dir, name+".json"), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	for _, unavailable := range []bool{false, true} {
-		name := "available"
+		name := "telemetry-available"
 		if unavailable {
-			name = "unavailable"
+			name = "telemetry-unavailable"
 		}
 		t.Run(name, func(t *testing.T) {
-			s := sampler{query: func(_ context.Context, args []string, _ time.Duration, _ map[string]string) ([]byte, error) {
+			s := sampler{commands: registry(map[string]string{"example": "/example/cli"}), query: func(_ context.Context, args []string, _ time.Duration, _ map[string]string) ([]byte, error) {
 				if unavailable {
 					return nil, errQuery
 				}
@@ -49,30 +61,40 @@ func TestFrontendContractFixtures(t *testing.T) {
 				backup += ".missing"
 			}
 			processes := map[int]process{10: {Name: "example", Executable: "example", Start: 1, Ticks: 10, RSS: 1024}}
-			fixture := row{
-				"schema_version": 1, "enabled": true, "collected_at": iso(now), "sample_at": iso(now), "sample_interval_seconds": 60,
+			// The first run has no earlier counters: CPU readings are unknown.
+			earlier, elapsed := baseline(processes), 60.0
+			var configError any
+			if unavailable {
+				earlier, elapsed, configError = nil, 0, "Saved panel settings are no longer valid for this server"
+			}
+			export(name, row{
+				"schema_version": 2, "enabled": true, "collected_at": iso(now), "sample_interval_seconds": 60, "config_error": configError,
+				"resources":     row{"at": iso(now), "cpu_percent": nil, "memory_percent": nil, "disk_percent": 10.0, "cpu_capacity_cores": 2},
 				"services":      s.services(ctx, []Unit{{Name: "Example", Unit: "example.service"}}, nil),
-				"processes":     topProcesses(processes, processes, 1, 100),
+				"processes":     topProcesses(earlier, processes, elapsed, 100),
 				"container":     row{"virtualization": "example", "cpu_count": 2, "cpuset": "0-1", "cpu_quota_cores": nil, "effective_cpu_cores": 2, "memory_limit_bytes": nil, "visible_memory_bytes": 10000, "memory_current_bytes": nil, "memory_working_set_bytes": nil, "container_uptime_seconds": 100, "host_uptime_seconds": 100, "limit_scope": "synthetic"},
 				"tailscale":     s.tailscale(ctx),
 				"directories":   s.directories(ctx, []Directory{{Name: "Example", Path: "/example"}}, nil, now, 900),
-				"jobs":          []row{s.systemdJob(ctx, Job{Unit: Unit{Name: "Example system task", Unit: "example.service"}, Kind: "systemd"}, nil), s.githubJob(ctx, Job{Unit: Unit{Name: "Example workflow"}, Kind: "github", Repository: "example/project", Workflow: "example.yml"}, nil, now, 300)},
-				"databases":     s.databases(ctx, []Database{{Name: "Example database", Service: "example", ServiceFile: "/private/example", LimitBytes: 10000}}),
-				"backup_stores": collectBackupStores([]BackupStore{{Name: "Example store", StatusFile: backup, MaxAge: 300}}, now),
-				"tunnels":       []row{}, "software": s.software(ctx, &SoftwareConfig{Tools: []SoftwareTool{{Name: "Example CLI", Kind: "npm", Package: "@example/cli", Executable: "/example/cli"}}}, nil, now), "cpu_capacity": row{"peak_cores": 0, "observed_since": nil},
-				"history": []row{{"at": iso(now), "cpu_percent": nil, "memory_percent": nil, "disk_percent": 10.0, "cpu_capacity_cores": 2}},
-			}
-			// Host uptime is not part of the fixture; service observations use a
-			// synthetic inactive unit and its uptime remains null.
-			body, err := json.Marshal(fixture)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if dir := os.Getenv("SERVER_STATUS_CONTRACT_DIR"); dir != "" {
-				if err := os.WriteFile(filepath.Join(dir, name+".json"), body, 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
+				"jobs":          []row{s.systemdJob(ctx, Job{Unit: Unit{Name: "Example system task", Unit: "example.service"}, Kind: "systemd", Category: "maintenance", MaxAgeSeconds: 86400}, nil), s.githubJob(ctx, Job{Unit: Unit{Name: "Example workflow"}, Kind: "github", Category: "backup", MaxAgeSeconds: 86400, Repository: "example/project", Workflow: "example.yml"}, nil, now, 300)},
+				"databases":     s.databases(ctx, []Database{{Name: "Example database", Kind: "postgres", Service: "example", ServiceFile: "/private/example", LimitBytes: 10000}}, nil, now, 300),
+				"backup_stores": collectBackupStores([]BackupStore{{Name: "Example store", StatusFile: backup, MaxAgeSeconds: 300}}, now),
+				"tunnels":       []row{},
+				"software":      s.software(ctx, Software{Tools: []SoftwareTool{{Name: "Example CLI", Kind: "npm", Package: "@example/cli", Command: "example"}}}, 21600, nil, now),
+			})
 		})
 	}
+	// History as the API serves it: the lines the collector wrote, as an array.
+	path := filepath.Join(t.TempDir(), "history.ndjson")
+	scanned := row{"at": iso(now.Add(-time.Minute)), "cpu_percent": 12.5, "cpu_capacity_cores": 2, "memory_percent": 30.0, "disk_percent": 10.0, "memory_bytes": 3000, "disk_used_bytes": 1000, "directory_bytes": row{"Example": 2048}}
+	if err := compactHistory(path, scanned, nil, 0, 2, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendHistory(path, row{"at": iso(now), "cpu_percent": nil, "cpu_capacity_cores": 2, "memory_percent": nil, "disk_percent": 10.0, "memory_bytes": nil, "disk_used_bytes": 1000}); err != nil {
+		t.Fatal(err)
+	}
+	history, err := readHistory(path)
+	if err != nil || len(history) != 2 {
+		t.Fatalf("history fixture: %v %v", history, err)
+	}
+	export("history", history)
 }

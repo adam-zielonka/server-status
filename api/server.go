@@ -1,41 +1,40 @@
 package main
 
 import (
+	"context"
 	"net/http"
+
 	"status/auth"
+	"status/config"
 	"status/mods"
 	"status/web"
 )
 
-func GetOnly(handler http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		handler(w, r)
-	}
-}
-
-func handleWithAuth[T any](mux *http.ServeMux, path string, f func() (T, error)) {
-	mux.HandleFunc(path, GetOnly(auth.Wrapper(f)))
-}
-
-func newHandler(apiOnly bool) (http.Handler, error) {
+func newHandler(store *config.Store, listen string, apiOnly bool) (http.Handler, error) {
+	auth.Configure(store.Server())
+	snapshots := mods.NewSnapshots(store.Collector())
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/auth", GetOnly(auth.Handler))
-	handleWithAuth(mux, "/api/ok", func() (string, error) { return "ok", nil })
-	handleWithAuth(mux, "/api/system", mods.System)
-	handleWithAuth(mux, "/api/memory", mods.Memory)
-	handleWithAuth(mux, "/api/load-average", mods.LoadAvg)
-	handleWithAuth(mux, "/api/file-system", mods.FileSystem)
-	handleWithAuth(mux, "/api/net", mods.Net)
-	mux.HandleFunc("/api/services", GetOnly(auth.WrapperContext(mods.Services)))
-	handleWithAuth(mux, "/api/telemetry", mods.Telemetry)
+	get := func(path string, handler http.Handler) {
+		mux.Handle("/api/"+path, allow(handler, http.MethodGet))
+	}
+	get("auth", http.HandlerFunc(auth.Handler))
+	get("ok", auth.Wrapper(func() (string, error) { return "ok", nil }))
+	get("system", auth.Wrapper(mods.System))
+	get("memory", auth.Wrapper(mods.Memory))
+	get("load-average", auth.Wrapper(mods.LoadAvg))
+	get("file-system", auth.Wrapper(mods.FileSystem))
+	get("net", auth.Wrapper(mods.Net))
+	get("services", auth.WrapperContext(func(ctx context.Context) ([]mods.Service, error) {
+		return mods.PortChecks(ctx, store.Effective().Monitoring.Ports)
+	}))
+	get("telemetry", auth.Require(http.HandlerFunc(snapshots.Telemetry)))
+	get("history", auth.Require(http.HandlerFunc(snapshots.History)))
+	mux.Handle("/api/config", allow(auth.Require(settingsHandler(store, listen)), http.MethodGet, http.MethodPut, http.MethodDelete))
+
 	// Unknown API paths must never return the dashboard HTML.
 	mux.HandleFunc("/api", http.NotFound)
 	mux.HandleFunc("/api/", http.NotFound)
+
 	if !apiOnly {
 		frontend, err := web.Handler()
 		if err != nil {

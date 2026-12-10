@@ -1,0 +1,102 @@
+{
+  "version": 2,
+  "server": {
+    "listen": "127.0.0.1:4000",
+    "session_ttl_seconds": 43200,
+    "secret": "replace-with-a-random-signing-secret",
+    "users": [
+      { "name": "example-user", "password": "replace-with-a-strong-password" }
+    ]
+  },
+  "collector": {
+    "data_dir": "/var/lib/server-status",
+    "sample_interval_seconds": 60,
+    "commands": {
+      "node": "/usr/bin/node",
+      "pnpm": "/usr/local/bin/pnpm",
+      "go": "/usr/local/go/bin/go",
+      "example": "/usr/local/bin/example"
+    }
+  },
+  "monitoring": {
+    "ports": {
+      "hosts": ["127.0.0.1"],
+      "services": [
+        { "name": "SSH", "port": 22 },
+        { "name": "Server Status", "port": 4000 }
+      ]
+    },
+    "intervals": {
+      "directories_seconds": 900,
+      "remote_seconds": 300,
+      "software_seconds": 21600
+    },
+    "tailscale": true,
+    "services": [
+      { "name": "SSH", "unit": "ssh.service" },
+      { "name": "Example application", "unit": "example.service" },
+      { "name": "Example user service", "unit": "example.service", "user": "example-user" }
+    ],
+    "directories": [
+      { "name": "Application data", "path": "/srv/example" },
+      { "name": "System logs", "path": "/var/log" }
+    ],
+    "tasks": [
+      {
+        "name": "Scheduled maintenance",
+        "kind": "systemd",
+        "unit": "example-maintenance.service",
+        "timer": "example-maintenance.timer",
+        "max_age_seconds": 7200
+      },
+      {
+        "name": "Application backup",
+        "kind": "github",
+        "category": "backup",
+        "repository": "example/project",
+        "workflow": "backup.yml",
+        "max_age_seconds": 172800
+      }
+    ],
+    "databases": [
+      {
+        "name": "Shared PostgreSQL",
+        "kind": "postgres",
+        "service": "example",
+        "service_file": "/etc/server-status/pg_service.conf",
+        "limit_bytes": 200000000
+      },
+      {
+        "name": "Example MySQL schema",
+        "kind": "mysql",
+        "config_file": "/etc/server-status/mysql.json",
+        "limit_bytes": 200000000
+      }
+    ],
+    "tunnels": [
+      {
+        "name": "Example application tunnel",
+        "hostnames": ["app.example.com"],
+        "metrics_port": 20241,
+        "expected_connections": 4
+      }
+    ],
+    "backup_stores": [
+      {
+        "name": "Configuration backups",
+        "status_file": "/var/lib/example-backup/status.json",
+        "max_age_seconds": 1800
+      }
+    ],
+    "software": {
+      "apt": true,
+      "tools": [
+        { "name": "Node.js", "kind": "node", "command": "node" },
+        { "name": "pnpm", "kind": "npm", "package": "pnpm", "command": "pnpm" },
+        { "name": "Go", "kind": "go", "command": "go" },
+        { "name": "Git", "kind": "apt", "package": "git" },
+        { "name": "Example CLI", "kind": "github", "repository": "example/project", "command": "example" }
+      ]
+    }
+  }
+}

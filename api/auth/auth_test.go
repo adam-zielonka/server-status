@@ -7,8 +7,6 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"status/config"
 	"strconv"
 	"strings"
@@ -55,26 +53,19 @@ func TestClientAddress(t *testing.T) {
 	}
 }
 
-func initializeAuth(t *testing.T, settings config.ServerAuth) config.ServerAuth {
+func initializeAuth(t *testing.T, settings config.Server) config.Server {
 	t.Helper()
-	body, err := json.Marshal(config.ServerConfig{Listen: config.Listen{Host: "127.0.0.1", Port: 4000}, Auth: settings})
-	if err != nil {
-		t.Fatal(err)
+	if settings.SessionTTLSeconds == 0 {
+		settings.SessionTTLSeconds = config.DefaultSessionTTLSeconds
 	}
-	path := filepath.Join(t.TempDir(), "auth.json")
-	if err := os.WriteFile(path, body, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := config.Initialize(path); err != nil {
-		t.Fatal(err)
-	}
-	return config.GetAuthSettings()
+	Configure(settings)
+	return current()
 }
 
-func testAuthSettings() config.ServerAuth {
-	return config.ServerAuth{
+func testAuthSettings() config.Server {
+	return config.Server{
 		Secret: "synthetic-secret",
-		Users:  []config.ServerUser{{Name: "example", Pass: " pass:with:colons "}, {Name: "other", Pass: " pass:with:colons "}},
+		Users:  []config.User{{Name: "example", Password: " pass:with:colons "}, {Name: "other", Password: " pass:with:colons "}},
 	}
 }
 
@@ -184,7 +175,7 @@ func TestCredentialChangesRevokeSessions(t *testing.T) {
 			}
 			switch change {
 			case "password":
-				settings.Users[0].Pass = "changed password"
+				settings.Users[0].Password = "changed password"
 			case "signing secret":
 				settings.Secret = "changed secret"
 			case "removed user":
@@ -192,7 +183,7 @@ func TestCredentialChangesRevokeSessions(t *testing.T) {
 			case "renamed user":
 				settings.Users[0].Name = "renamed"
 			case "unrelated user":
-				settings.Users[1].Pass = "changed other password"
+				settings.Users[1].Password = "changed other password"
 			}
 			settings = initializeAuth(t, settings)
 			if err := ValidateToken(token); (err == nil) != (change == "unrelated user") {
@@ -200,7 +191,7 @@ func TestCredentialChangesRevokeSessions(t *testing.T) {
 			}
 			if change == "password" || change == "signing secret" {
 				resetLimiter(t)
-				w := login(t, settings.Users[0].Name, settings.Users[0].Pass)
+				w := login(t, settings.Users[0].Name, settings.Users[0].Password)
 				if w.Code != http.StatusOK {
 					t.Fatal("changed credentials cannot sign in")
 				}
@@ -228,7 +219,7 @@ func TestStatelessSessionRestorationAndLifetimePolicy(t *testing.T) {
 	if validateTokenAt(token, later) != nil {
 		t.Fatal("TTL changes apply to newly issued sessions")
 	}
-	settings.Users[0].Pass = "changed"
+	settings.Users[0].Password = "changed"
 	initializeAuth(t, settings)
 	if validateTokenAt(token, later) == nil {
 		t.Fatal("password change must invalidate the token")
@@ -358,7 +349,7 @@ func TestSessionTamperingCannotInvokeProtectedHandler(t *testing.T) {
 
 func TestSessionKeyEncodingIsUnambiguous(t *testing.T) {
 	settings := testAuthSettings()
-	settings.Users = []config.ServerUser{{Name: "a", Pass: "bc"}, {Name: "ab", Pass: "c"}}
+	settings.Users = []config.User{{Name: "a", Password: "bc"}, {Name: "ab", Password: "c"}}
 	first, err := sessionSigningKey(settings, "a")
 	if err != nil {
 		t.Fatal(err)

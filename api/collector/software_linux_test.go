@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"status/config"
 	"strings"
 	"testing"
 	"time"
@@ -41,15 +42,22 @@ func TestSoftwareReleaseChannelsAndComparison(t *testing.T) {
 		}
 	}
 }
+
+// registry is the effective command table for a root-owned configuration that
+// registers extra programs.
+func registry(extra map[string]string) map[string]string {
+	return config.Collector{Commands: extra}.CommandRegistry()
+}
+
 func TestSoftwareFailurePrivacyAndCache(t *testing.T) {
 	now := time.Now()
 	calls := 0
 	s := sampler{query: func(context.Context, []string, time.Duration, map[string]string) ([]byte, error) {
 		calls++
 		return nil, errors.New("private-command-output")
-	}}
-	cfg := &SoftwareConfig{Tools: []SoftwareTool{{Name: "Example", Kind: "manual", Executable: "/example/bin/tool"}}}
-	first := s.software(context.Background(), cfg, nil, now)
+	}, commands: registry(map[string]string{"tool": "/example/bin/tool"})}
+	cfg := Software{Tools: []SoftwareTool{{Name: "Example", Kind: "manual", Command: "tool"}}}
+	first := s.software(context.Background(), cfg, 21600, nil, now)
 	body, _ := json.Marshal(first)
 	if strings.Contains(string(body), "private-command-output") || strings.Contains(string(body), "/example") {
 		t.Fatal("private details exposed")
@@ -59,18 +67,27 @@ func TestSoftwareFailurePrivacyAndCache(t *testing.T) {
 	}
 	var cached map[string]any
 	_ = json.Unmarshal(body, &cached)
-	s.software(context.Background(), cfg, cached, now.Add(time.Minute))
+	s.software(context.Background(), cfg, 21600, cached, now.Add(time.Minute))
 	if calls != 1 {
 		t.Fatal("cache not used")
 	}
-	cfg.Tools[0].Executable = "/different/bin/tool"
-	s.software(context.Background(), cfg, cached, now.Add(time.Minute))
+	// Re-registering the name to another executable is a configuration change.
+	s.commands = registry(map[string]string{"tool": "/different/bin/tool"})
+	s.software(context.Background(), cfg, 21600, cached, now.Add(time.Minute))
 	if calls != 2 {
 		t.Fatal("changed configuration must invalidate cache")
 	}
-	s.software(context.Background(), cfg, cached, now.Add(7*time.Hour))
+	s.software(context.Background(), cfg, 21600, cached, now.Add(7*time.Hour))
 	if calls != 3 {
 		t.Fatal("expired cache not refreshed")
+	}
+	// A name missing from the registry is never executed, whatever it looks like.
+	s.commands = registry(nil)
+	for _, command := range []string{"tool", "/bin/sh", ""} {
+		r := s.softwareTool(context.Background(), SoftwareTool{Name: "Example", Kind: "manual", Command: command}, now)
+		if calls != 3 || r["status"] != "unknown" || r["error"] == nil {
+			t.Fatalf("unregistered program %q was executed", command)
+		}
 	}
 }
 
@@ -126,12 +143,12 @@ func TestVersionSubcommandAndDeduplication(t *testing.T) {
 			return []byte("example 4.3.3"), nil
 		}
 		return []byte("Listing...\nexample/stable 2.0-1 amd64 [upgradable from: 1.0-1]\nother/stable 3.0-1 amd64 [upgradable from: 2.0-1]\n"), nil
-	}}
-	r := s.softwareTool(context.Background(), SoftwareTool{Name: "Example", Kind: "manual", Executable: "/example", VersionCommand: "version"}, time.Now())
+	}, commands: registry(map[string]string{"example": "/example"})}
+	r := s.softwareTool(context.Background(), SoftwareTool{Name: "Example", Kind: "manual", Command: "example", VersionCommand: "version"}, time.Now())
 	if r["installed_version"] != "4.3.3" {
 		t.Fatal(r)
 	}
-	result := s.software(context.Background(), &SoftwareConfig{APT: true, Tools: []SoftwareTool{{Name: "Example", Kind: "apt", Package: "example"}}}, nil, time.Now()).(row)
+	result := s.software(context.Background(), Software{APT: true, Tools: []SoftwareTool{{Name: "Example", Kind: "apt", Package: "example"}}}, 21600, nil, time.Now()).(row)
 	updates := result["apt"].(row)["updates"].([]row)
 	if len(updates) != 1 || updates[0]["name"] != "other" {
 		t.Fatal(updates)

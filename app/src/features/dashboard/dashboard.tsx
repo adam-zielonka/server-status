@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, RefreshCw } from 'lucide-react'
 import { AppShell } from '@/components/app-shell'
 import { navigation, pageFromHash } from '@/lib/navigation'
@@ -7,8 +7,9 @@ import { TelemetrySourceProvider } from '@/components/telemetry-card'
 import { Button } from '@/components/ui/button'
 import { useApi, useMetricSourceErrors } from '@/hooks/use-api'
 import { formatDate } from '@/lib/format'
-import { monitoringIssues } from '@/lib/monitoring'
-import type { Page } from '@/types'
+import { monitoringIssues, withCurrentSample } from '@/lib/monitoring'
+import { Skeleton } from '@/components/ui/skeleton'
+import type { Page, TelemetrySnapshot } from '@/types'
 import { Overview } from './overview'
 import { ServicesPage } from './services'
 import { ProcessesPage } from './processes'
@@ -18,11 +19,21 @@ import { SystemPage } from './system'
 import { SoftwarePage } from './software'
 import { TasksPage } from './tasks'
 
+const SettingsPage = lazy(() => import('./settings'))
+// Views that chart or aggregate the recorded series; the others need only the
+// current sample carried by the snapshot itself.
+const historyPages: Page[] = ['overview', 'storage']
+
 export function Dashboard() {
   const system = useApi('system')
   const telemetry = useApi('telemetry')
   const sourceErrors = useMetricSourceErrors()
   const [page, setPage] = useState<Page>(() => pageFromHash() || 'overview')
+  const history = useApi(
+    'history',
+    telemetry.data?.enabled === true && historyPages.includes(page),
+    60000,
+  )
   const previousPage = useRef(page)
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
@@ -47,11 +58,21 @@ export function Dashboard() {
       previousPage.current = page
     }
   }, [page])
-  const snapshot = telemetry.data?.enabled ? telemetry.data : undefined
+  const snapshot = useMemo<TelemetrySnapshot | undefined>(
+    () =>
+      telemetry.data?.enabled
+        ? {
+            ...telemetry.data,
+            history: withCurrentSample(history.data, telemetry.data.resources),
+          }
+        : undefined,
+    [telemetry.data, history.data],
+  )
   const issues = snapshot ? monitoringIssues(snapshot, now) : []
   const issueCounts: Partial<Record<Page, number>> = {}
   for (const issue of issues) issueCounts[issue.page] = (issueCounts[issue.page] || 0) + 1
-  const error = telemetry.error || system.error
+  const error =
+    telemetry.error || system.error || (historyPages.includes(page) ? history.error : null)
   const loading = telemetry.isPending || system.isPending
   const health =
     error || sourceErrors || issues.length
@@ -103,6 +124,7 @@ export function Dashboard() {
               onClick={() => {
                 void telemetry.refetch()
                 void system.refetch()
+                if (history.error) void history.refetch()
               }}
             >
               <RefreshCw className="size-3" />
@@ -134,6 +156,11 @@ export function Dashboard() {
         )}
         {page === 'software' && <SoftwarePage snapshot={snapshot} now={now} />}
         {page === 'tasks' && <TasksPage snapshot={snapshot} now={now} />}
+        {page === 'settings' && (
+          <Suspense fallback={<Skeleton className="h-[360px] w-full rounded-xl" />}>
+            <SettingsPage />
+          </Suspense>
+        )}
       </AppShell>
     </TelemetrySourceProvider>
   )

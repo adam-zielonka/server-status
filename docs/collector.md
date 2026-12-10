@@ -4,12 +4,19 @@ The Linux collector adds systemd health, process resource usage, container/cgrou
 allocation, Tailscale status, persistent resource history, directory growth, and
 scheduled task/backup results. Code, UI and examples use English.
 
-The Go collector runs as `server-status collect --config /path/to/collector.json`
-from the same executable that serves the dashboard and API. It is a separate
-process from the HTTP API. It runs read-only commands on a timer and atomically
-writes an allowlisted snapshot. The API remains an
-unprivileged process without command execution or service-control endpoints.
-`/api/telemetry` requires JWT authentication, like the existing metrics.
+The Go collector runs as `server-status collect --config /path/to/config.json`
+from the same executable, and the same [configuration file](configuration.md),
+that serve the dashboard and API. It is a separate process from the HTTP API.
+It runs read-only commands on a timer, atomically replaces an allowlisted
+snapshot and appends one resource sample to the history file. The API remains
+an unprivileged process without command execution or service-control endpoints.
+`/api/telemetry` and `/api/history` require JWT authentication, like the other
+metrics.
+
+A run takes one reading and exits: it does not wait to sample CPU, keeps no
+process in memory between runs, reads all systemd units with one call per
+service manager and rewrites the history file only once an hour. On a small
+container a run costs a few hundredths of a CPU-second.
 
 ## Privacy boundaries
 
@@ -39,22 +46,25 @@ as root to read process counters and directory metadata. It has no listener,
 uses no shell, and has a read-only filesystem with limited capabilities. Only
 root may edit its configuration or installed code.
 
-Follow the complete [installation guide](../docs/installation.md) for the API,
-credential delivery, minimal collector configuration, ownership and units. The
-minimal configuration collects core samples without enabling optional sources.
-The full example is a catalog: configure its integrations before using it. The
-collector unit creates private state and publishes a group-readable snapshot;
-the API does not need access to collector configuration or state.
+Follow the complete [installation guide](installation.md) for credential
+delivery, the minimal configuration, ownership and units, and the
+[configuration reference](configuration.md) for every field. The minimal
+configuration collects core samples without enabling optional sources. The full
+example is a catalog: configure its integrations before using it. The collector
+publishes a group-readable snapshot and history and keeps its counters private.
 
-Without `telemetry_file`, `/api/telemetry` reports disabled and operations views
-show disabled states.
-Configure `units` for long-running services, `directories` for disk growth, and
-`jobs` for systemd oneshots and GitHub Actions workflows. Service/task entries
-accept an optional `user` for a user service manager; tasks accept a `timer`.
+Without `collector.data_dir`, `/api/telemetry` reports disabled and operations
+views show disabled states.
+Configure `monitoring.services` for long-running units, `directories` for disk
+growth, and `tasks` for systemd oneshots and GitHub Actions workflows.
+Service/task entries accept an optional `user` for a user service manager;
+tasks accept a `timer`. The same lists can be edited on the dashboard's
+Settings page; the collector applies saved settings on its next run.
 
-The timer defaults to 60 seconds. Keep `sample_interval_seconds` aligned with
-`OnUnitActiveSec` if changing it. Directory scans default to 15 minutes; GitHub
-checks default to 5 minutes. Set `max_age_seconds` per task to match its schedule,
+The timer defaults to 60 seconds. Keep `collector.sample_interval_seconds`
+equal to `OnUnitActiveSec` if changing it. Directory scans default to 15
+minutes; GitHub workflow and database checks to 5 minutes
+(`monitoring.intervals`). Set `max_age_seconds` per task to match its schedule,
 including weekends. Unreachable or missing sources are explicitly unknown.
 
 The snapshot retains the last observed systemd attempt, completion, outcome,
@@ -68,30 +78,37 @@ or infer a successful attempt from systemd's default `Result=success` alone.
 
 ## Tool paths and GitHub identity
 
-Optional `commands` maps symbolic names `systemctl`, `runuser`, `du`, `gh`,
-`psql`, `tailscale`, `systemd-detect-virt`, `apt`, `apt-cache`, `dpkg`, and
-`dpkg-query` to trusted absolute executable paths. Omitted entries retain the
-built-in defaults. Only root should control these executables and configuration;
-do not use untrusted paths. Optional `github_config_dir` is an absolute path to
-a private GitHub CLI configuration directory. When omitted, the collector uses
-the invoking user's normal `gh` defaults and environment; no root-specific
-configuration directory is forced. Ensure the service account can access any
-configured sources without exposing credentials.
+`collector.commands` maps symbolic names to trusted absolute executable paths.
+The built-in names `systemctl`, `runuser`, `du`, `gh`, `psql`, `tailscale`,
+`systemd-detect-virt`, `apt`, `apt-cache`, `dpkg` and `dpkg-query` default to
+`/usr/bin/<name>` (`runuser`: `/usr/sbin/runuser`); an entry with the same name
+replaces that default. Any other entry registers a program for a
+[software check](#software-updates). For example,
+`"commands": {"gh": "/usr/local/bin/gh", "node": "/usr/bin/node"}` changes only
+the GitHub CLI executable and makes `node` available to software checks.
 
-Defaults use `/usr/bin/<name>` except `runuser`, which uses `/usr/sbin/runuser`.
-For example, `"commands": {"gh": "/usr/local/bin/gh"}` changes only the GitHub
-CLI executable. Commands still run without a shell and keep the same fixed
-arguments, timeouts and output limits. Configuration validation checks path
-syntax; it does not prove that an executable exists or can access its source.
-Software inventory's explicit `executable` paths remain independent of these
-integration overrides.
+This registry is the only place a program path can be configured, and it lives
+in the root-owned section of the file. Settings saved in the dashboard refer to
+entries by name and cannot add one. Commands run without a shell, with fixed
+arguments, timeouts and output limits. Validation checks path syntax; it does
+not prove that an executable exists or can access its source. Only root should
+control these executables and the configuration.
+
+Optional `collector.github_config_dir` is an absolute path to a private GitHub
+CLI configuration directory. When omitted, the collector uses the invoking
+user's normal `gh` defaults and environment; no root-specific configuration
+directory is forced. Ensure the service account can access any configured
+sources without exposing credentials.
 
 ## Metric semantics
 
 - Service uptime uses systemd monotonic timestamps. Restarts show current
   `NRestarts`. Last observed errors persist, without historical journal scraping.
-- Process CPU uses a roughly one-second sample: 100% means one logical CPU.
-  Reused PIDs never inherit the previous process's counter.
+- Process CPU is the average since the previous collector run (about one
+  sampling interval): 100% means one logical CPU. A process without a counter
+  from the previous run, and every process on the first run after a boot or a
+  long pause, has no CPU estimate. Reused PIDs never inherit the previous
+  process's counter.
 - Processes include parent PID/name, executable basename (no full path), and
   the innermost systemd service name from cgroup metadata when available.
   All members of the same systemd service cgroup are grouped together,
@@ -104,13 +121,16 @@ integration overrides.
   browser instances stay standalone. Browser instance counts remain visible
   in groups, and individual browser processes retain their browser main PID.
   The group PID is the oldest observed root when a service has several roots.
-  All observed processes and groups are included in the sorted rankings, with
-  no top-N limit. The UI expands a group into its complete process list.
+  All observed processes and groups are published once, with no top-N limit;
+  the UI sorts them by memory or CPU and expands a group into its members.
   Summed RSS can count shared pages repeatedly; it is not unique physical memory.
   A group CPU estimate is unavailable if any member lacks a valid CPU sample.
   Exited/missing ancestors cannot be reconstructed. PID lists include every
-  observed member. `top_cpu` and `top_memory` contain full rankings.
-- Overall CPU uses the visible cgroup CPU counter normalized to cpuset/quota.
+  observed member.
+- Overall CPU uses the visible cgroup CPU counter, averaged between two runs
+  and normalized to cpuset/quota. It covers the whole interval, including
+  short bursts a point sample would miss; the collector does not wait to
+  measure it. Without a usable earlier reading it is unavailable, never zero.
   Optional `cpu_capacity_cores` sets a positive capacity in logical CPU units
   when a host limit is hidden. For example, `"cpu_capacity_cores": 1` makes
   one fully used CPU equal 100%, even with two visible logical CPUs (previously
@@ -119,24 +139,24 @@ integration overrides.
   calibration, not proof of a host quota. Raw utilization and resource-alert
   thresholds keep this allocation-based scale.
   The **CPU usage** card, resource history and resource alerts all use the same
-  allocation-based percentage. The UI does not normalize readings to a historical
-  peak or display additional CPU scales. Legacy peak metadata remains in collector
-  state and snapshots for compatibility but is not used by the dashboard.
-  Retained CPU history is rescaled using each point's saved capacity (legacy
-  points use the previous snapshot's allocation); values with an unknown
+  allocation-based percentage. Retained CPU history is rescaled once when the
+  capacity changes, using each sample's saved capacity; values with an unknown
   original scale become unavailable. Process CPU remains per logical CPU.
-  Short sampling bursts may exceed 100%; values are not clipped.
+  Values are not clipped at 100%.
   Memory working set is `memory.current - inactive_file`; its percentage uses
   a finite cgroup limit or visible `/proc/meminfo` memory as a fallback.
   Total cgroup memory including file cache is displayed separately.
 - Ancestor cgroup limits may be hidden. "No finite limit visible" does not
   assert unlimited host resources. PID 1 lifetime is separate from the kernel
   boot clock and uses matching clock sources.
-- History starts at installation, retains up to 24 hours and survives API and
-  collector restarts. Missing samples are never fabricated. Stale snapshots
-  are marked after three intervals (at least three minutes); chart gaps remain.
+- History starts at installation, retains 24 hours and survives API and
+  collector restarts. Each run appends one line to `history.ndjson`; expired
+  samples are dropped hourly. Missing samples are never fabricated. Stale
+  snapshots are marked after three intervals (at least three minutes); chart
+  gaps remain.
 - Directory sizes are allocated bytes from `du -sx -B1`, respecting mount
-  boundaries. Growth compares actual observations in the selected time window.
+  boundaries. A size enters history when it is measured, not on every sample.
+  Growth compares actual observations in the selected time window.
   Failed scans retain their last value and timestamp, with an explicit error.
 - A successful inactive oneshot is a successful task. Known successful runs are
   retained across later observed failures. Workflow success reports metadata;
@@ -150,13 +170,13 @@ integration overrides.
 ```bash
 ./build.sh frontend
 (cd api && go test ./...)
-systemd-analyze verify collector/server-status-collector.service collector/server-status-collector.timer
+systemd-analyze verify deploy/server-status-collector.service deploy/server-status-collector.timer
 systemctl status server-status-collector.timer
 journalctl -u server-status-collector.service -n 20 --no-pager
 ```
 
 Disable with `systemctl disable --now server-status-collector.timer`, remove
-`telemetry_file` from the private API configuration, and restart the API.
+the `collector` section from the configuration, and restart the API.
 History remains on disk; remove it separately only when intended. Do not reset
 unrelated Tailscale Serve mappings.
 
@@ -167,8 +187,11 @@ References: [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgrou
 
 ### PostgreSQL (default)
 
-Optional `databases` entries default to `kind: "postgres"` when `kind` is omitted,
-preserving existing configuration. PostgreSQL entries contain `name`, `service`,
+Optional `monitoring.databases` entries default to `kind: "postgres"` when
+`kind` is omitted. They are queried at `intervals.remote_seconds` (five minutes
+by default), not on every sample: each check opens a connection, and a query
+every minute would keep an auto-suspending database awake. PostgreSQL entries
+contain `name`, `service`,
 `service_file` (absolute path to a private libpq service file) and `limit_bytes` (bytes, not MiB). Requires
 `psql`. Store credentials in a separate 0600 passfile referenced by that service;
 use verified TLS. Credentials are never passed in process arguments or snapshot
@@ -181,10 +204,10 @@ Capacity is operator supplied; this check does not impose a database quota.
 ### MySQL / MariaDB
 
 Set `kind: "mysql"` (or `"mariadb"`), `name`, positive `limit_bytes`, and an
-absolute `mysql_config_file`; omit `service` and `service_file`. The existing
+absolute `config_file`; omit `service` and `service_file`. The existing
 Storage row and capacity alerts are reused without changing the snapshot contract.
 The private JSON file has exactly the fields shown in
-[`mysql-config.example.json`](mysql-config.example.json):
+[`mysql-config.example.json`](../deploy/mysql-config.example.json):
 
 ```json
 {
@@ -206,8 +229,8 @@ are capped at 16 KiB for JSON, 64 KiB for password and 1 MiB for CA PEM. The
 password is read **byte-exact**, including spaces, Unicode, CR/LF or an empty
 file; write the submitted secret without appending a newline. Unknown fields,
 invalid types and invalid TLS combinations are rejected. The collector validates
-private input each attempt; the top-level `config check` validates the engine
-and config path, without connecting or opening the referenced private files.
+private input each attempt; `config check` validates the engine and config
+path, without connecting or opening the referenced private files.
 
 TLS 1.2+ is mandatory, with no plaintext fallback. CA mode requires both the
 trusted CA PEM and the expected certificate DNS/IP SAN in `tls_server_name`,
@@ -273,7 +296,7 @@ References (verified for this implementation):
 
 ## Cloudflare Tunnels
 
-Optional `tunnels` entries define a display `name`, configured `hostnames`, a
+Optional `monitoring.tunnels` entries define a display `name`, configured `hostnames`, a
 unique `metrics_port` and `expected_connections` (default 4). Give each local
 cloudflared connector a fixed metrics listener, for example
 `cloudflared tunnel --metrics 127.0.0.1:20241 run ...`. Bind it only to loopback:
@@ -301,10 +324,11 @@ Reference: [Cloudflare tunnel metrics](https://developers.cloudflare.com/cloudfl
 
 ## Software updates
 
-Optional `software` enables read-only APT and explicitly configured CLI checks.
-`interval_seconds` defaults to 21600 (six hours), with a range of 3600 to 604800 seconds.
-Up to 24 `tools` accept a unique `name` and `kind`, plus an absolute
-`executable` for non-APT sources:
+Optional `monitoring.software` enables read-only APT and explicitly configured
+CLI checks. `intervals.software_seconds` defaults to 21600 (six hours), with a
+range of 3600 to 604800 seconds. Up to 24 `tools` accept a unique `name` and
+`kind`, plus a `command` for non-APT sources. `command` is the name of a
+`collector.commands` entry, never a path; an unregistered name is not run:
 
 - `npm`: `package`, optional dist-tag `channel` (default `latest`).
 - `github`: `repository` (`owner/repo`), latest non-prerelease GitHub release.
@@ -313,13 +337,13 @@ Up to 24 `tools` accept a unique `name` and `kind`, plus an absolute
 - `apt`: `package`, installed Debian version and local APT candidate; no executable needed.
 - `manual`: installed version only, explicitly unknown release availability.
 
-Each executable runs with `--version` (`go` uses `version`), without a shell.
+Each registered program runs with `--version` (`go` uses `version`), without a shell.
 Optional `version_command: "version"` selects that fixed subcommand instead.
 APT tools query dpkg-query and apt-cache, comparing full Debian versions with
 dpkg; they never run the package executable. Configured APT packages get a
 permanent row and are omitted from the generic APT update rows to avoid duplicates.
 APT candidates use local indexes; the global APT freshness warning still applies.
-Choose trusted, root-owned executables. Commands and HTTP requests have time and
+Register only trusted, root-owned executables. Commands and HTTP requests have time and
 output bounds; at most four tools run concurrently. Only fixed public registry
 hosts are queried, without credentials, proxies or redirects. No update command
 is run. An available release is informational, not a compatibility assessment.
@@ -339,8 +363,7 @@ This identifies an available source, not the historical origin of an installed
 package. Unknown, ambiguous or unavailable APT origins have no link. Only fixed
 public destinations are emitted; arbitrary repository URLs, credentials and
 private paths are never copied. Link lookup failure does not change update status.
-Older snapshots without links remain valid; upgrading to 5.1 refreshes the
-software cache at the next collection without resetting history.
+Upgrading refreshes the software cache at the next collection.
 
 `apt: true` lists all installed packages reported by local `apt list --upgradable`,
 preserving Debian epochs/revisions. It neither refreshes indexes nor installs
@@ -349,13 +372,13 @@ The local security index publication date is shown; missing indexes or a date
 older than 48 hours make APT status unknown while retaining reported candidates.
 Held/phased packages may be listed; availability does not promise an upgrade.
 Distribution-managed tools should normally use APT, since upstream version
-numbers do not account for distribution security backports. CLI executable paths
+numbers do not account for distribution security backports. Executable paths
 and package/repository configuration are not exported in telemetry.
 
 
 ## Backup storage measurements
 
-`backup_stores` optionally reads small JSON status files produced by a separate
+`monitoring.backup_stores` optionally reads small JSON status files produced by a separate
 backup checker. Configure a label, absolute `status_file`, and
 `max_age_seconds` (60–604800). The collector only reads these files; it does not
 receive SSH keys, connect to remote stores, create backups, or delete archives.
@@ -367,14 +390,5 @@ Missing, invalid, stale, future-dated or oversized measurements become unknown;
 unavailable capacity is never reported as zero. Extra fields and raw source
 errors are omitted from the published snapshot. The UI independently expires
 old measurements and shows alerts in Overview and capacity in Storage.
-Monitor the actual backup service/timer separately under `jobs` with category
+Monitor the actual backup service/timer separately under `tasks` with category
 `backup` to detect failed runs and overdue copies.
-
-## Upgrading to 4.6.1
-
-The agent task board integration has been removed. Existing configuration files
-remain loadable; remove the unused `agent_queue` option when convenient. The
-collector no longer reads its source or queries GitHub Projects, and its next
-sample drops the old queue snapshot/cache while retaining resource history and
-CPU peak metadata. GitHub Actions jobs and software release checks are unchanged.
-MySQL/MariaDB and PostgreSQL monitoring remain supported.

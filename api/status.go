@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"runtime"
 	"status/collector"
 	"status/config"
-	"strconv"
 	"syscall"
 	"time"
 )
@@ -34,13 +34,15 @@ const usage = `Usage: server-status <command> [options]
 
 Commands:
   serve         Serve the embedded dashboard and authenticated API
-  collect       Collect one Linux telemetry snapshot (no HTTP listener)
-  config check  Validate API or collector configuration without starting work
-  version       Print the application and Go versions
-  help          Show this help
+  collect         Collect one Linux telemetry snapshot (no HTTP listener)
+  config check    Validate the configuration file without starting work
+  config migrate  Convert 5.x configuration files to the current format
+  version         Print the application and Go versions
+  help            Show this help
 
-Run "server-status serve --help" or "server-status config check --help" for options.
-The collector runs separately with its own permissions, using the same binary.
+Run "server-status <command> --help" for options. Both serve and collect read
+the same configuration file; the collector runs separately with its own
+permissions, using the same binary.
 `
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -66,36 +68,45 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "collect":
 		flags := flag.NewFlagSet("collect", flag.ContinueOnError)
 		flags.SetOutput(stderr)
-		path := flags.String("config", "", "private collector configuration path (required)")
+		// The collector usually runs as root: it never guesses a file from the
+		// working directory.
+		path := flags.String("config", "", "configuration path (required)")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			return helpResult(err)
 		}
-		settings, err := collector.Load(*path)
+		if *path == "" {
+			return fmt.Errorf("collect requires --config with an explicit configuration path")
+		}
+		settings, err := config.Load(*path)
 		if err != nil {
 			return err
 		}
 		return collector.Run(ctx, settings)
 	case "config":
-		if len(args) < 2 || args[1] != "check" {
-			return fmt.Errorf("usage: server-status config check [--config path]")
+		if len(args) < 2 || args[1] != "check" && args[1] != "migrate" {
+			return fmt.Errorf("usage: server-status config check|migrate [options]")
+		}
+		if args[1] == "migrate" {
+			return migrate(args[2:], stdout, stderr)
 		}
 		flags := flag.NewFlagSet("config check", flag.ContinueOnError)
 		flags.SetOutput(stderr)
 		path := flags.String("config", "", "configuration path (default: config.json in the working directory)")
-		isCollector := flags.Bool("collector", false, "validate collector configuration instead of API configuration (requires --config)")
 		if err := parseFlags(flags, args[2:]); err != nil {
 			return helpResult(err)
 		}
-		if *isCollector {
-			if _, err := collector.Load(*path); err != nil {
-				return err
-			}
-		} else {
-			if _, err := config.Load(*path); err != nil {
-				return err
-			}
+		settings, err := config.Load(*path)
+		if err != nil {
+			return err
 		}
-		_, err := fmt.Fprintln(stdout, "Configuration is valid.")
+		// Panel settings are reported, not fatal: the collector falls back to
+		// the file's monitoring section when they are rejected.
+		if effective := settings.EffectiveMonitoring(); effective.Error != "" {
+			fmt.Fprintln(stdout, "Note:", effective.Error+"; the file's monitoring section is in use.")
+		} else if effective.Source == "panel" {
+			fmt.Fprintln(stdout, "Note: monitoring settings saved in the panel replace the file's monitoring section.")
+		}
+		_, err = fmt.Fprintln(stdout, "Configuration is valid.")
 		return err
 	default:
 		return fmt.Errorf("unknown command %q; run server-status --help", args[0])
@@ -128,17 +139,18 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err := parseFlags(flags, args); err != nil {
 		return helpResult(err)
 	}
-	if err := config.Initialize(*path); err != nil {
+	settings, err := config.Load(*path)
+	if err != nil {
 		return err
 	}
-	address := config.GetListenAddress()
+	address := settings.Server.Listen
 	if *listen != "" {
-		if err := validateListen(*listen); err != nil {
-			return err
+		if err := config.ValidateListen(*listen); err != nil {
+			return fmt.Errorf("listen %w", err)
 		}
 		address = *listen
 	}
-	handler, err := newHandler(*apiOnly)
+	handler, err := newHandler(config.NewStore(settings), address, *apiOnly)
 	if err != nil {
 		return err
 	}
@@ -178,14 +190,30 @@ func serveResult(err error) error {
 	return nil
 }
 
-func validateListen(address string) error {
-	_, port, err := net.SplitHostPort(address)
+// migrate prints the converted configuration to stdout and follow-up notes to
+// stderr, so the result can be redirected into a new private file.
+func migrate(args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("config migrate", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	api := flags.String("config", "", "5.x API configuration path (required)")
+	collectorPath := flags.String("collector", "", "5.x collector configuration path (optional)")
+	if err := parseFlags(flags, args); err != nil {
+		return helpResult(err)
+	}
+	if *api == "" {
+		return fmt.Errorf("config migrate requires --config with the 5.x API configuration")
+	}
+	converted, notes, err := config.Migrate(*api, *collectorPath)
 	if err != nil {
-		return fmt.Errorf("listen must be host:port (use brackets around IPv6 addresses)")
+		return err
 	}
-	number, err := strconv.Atoi(port)
-	if err != nil || number < 1 || number > 65535 {
-		return fmt.Errorf("listen port must be between 1 and 65535")
+	body, err := json.MarshalIndent(converted, "", "  ")
+	if err != nil {
+		return err
 	}
-	return nil
+	for _, note := range notes {
+		fmt.Fprintln(stderr, "Note:", note)
+	}
+	_, err = fmt.Fprintf(stdout, "%s\n", body)
+	return err
 }

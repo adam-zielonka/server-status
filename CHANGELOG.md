@@ -1,5 +1,49 @@
 # Changelog
 
+## 6.0.0 — 2026-12-10
+
+Breaking: one configuration file in a new format, and snapshot schema 2. Follow
+the [migration guide](docs/migration-6.0.md); `server-status config migrate`
+converts 5.x files. Existing sessions stay valid.
+
+- **Settings page.** Edit what is monitored — port checks, services,
+  directories, tasks, databases, tunnels, backup stores, software checks and
+  refresh intervals — from the dashboard. Port checks apply immediately, the
+  rest on the collector's next run. Saved settings replace the file's
+  `monitoring` section and can be discarded to return to the file.
+- **Trust boundary.** Sign-in, the listener and the programs the collector may
+  run stay in the root-owned file. Software checks refer to a registered
+  `collector.commands` entry by name, so the Settings page cannot introduce an
+  executable. The collector treats saved settings as untrusted input and falls
+  back to the file, with a dashboard warning, if they are rejected.
+- **One configuration file** (`version: 2`) with `server`, `collector` and
+  `monitoring` sections replaces the API and collector files. Parsing is strict
+  for the whole file and errors name the offending field without repeating
+  values. `collector.data_dir` replaces `telemetry_file`, `snapshot_file` and
+  `state_file`.
+- **Lighter collector.** CPU is averaged between runs instead of sampled for
+  one second on every run, so a run no longer waits and reads `/proc` once.
+  Resource history is an append-only file: a run writes one short line instead
+  of rewriting the full 24-hour history twice. Remote databases are checked
+  every five minutes by default instead of every minute, and systemd units
+  are read with one `systemctl` call per service manager instead of one per
+  unit. Interrupted runs no longer leave temporary files behind.
+- **Lighter API and dashboard.** The snapshot no longer carries the history and
+  lists each process once; history has its own endpoint, requested only by
+  pages that chart it. Snapshot and history are served from memory with `ETag`
+  and gzip, so polls between collector runs transfer nothing. Embedded assets
+  are served compressed.
+- CPU values now describe the whole sampling interval, including bursts a point
+  sample missed. The first run after installation, a reboot or a long pause
+  reports CPU as unavailable rather than guessing.
+- Directory sizes are recorded in history when they are measured, not copied
+  into every sample.
+- Removed: legacy CPU peak metadata, the ignored `external` and `agent_queue`
+  options, `config check --collector`, and the background task of the sign-in
+  rate limiter.
+- Example configuration and all systemd units now live in `deploy/`; the
+  collector guide moved to `docs/collector.md`.
+
 ## 5.1.2 — 2026-11-05
 
 - Simplify CPU monitoring to the standard utilization percentage shared by the

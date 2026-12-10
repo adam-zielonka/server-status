@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   Network,
   Server,
+  Settings,
   type LucideIcon,
 } from 'lucide-react'
 import type { Page } from '@/types'
@@ -71,5 +72,11 @@ export const navigation: { id: Page; label: string; icon: LucideIcon; descriptio
     label: 'Tasks & backups',
     icon: CheckCheck,
     description: 'Keep track of scheduled maintenance and backups.',
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    icon: Settings,
+    description: 'Choose what this server monitors.',
   },
 ]

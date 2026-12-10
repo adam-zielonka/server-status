@@ -11,6 +11,7 @@ import {
   latestHistoryPoint,
   hasFullHistoryWindow,
   snapshotIsStale,
+  withCurrentSample,
 } from './monitoring'
 import type { HistoryPoint, Job } from '@/types'
 
@@ -114,6 +115,35 @@ describe('freshness and health', () => {
     delete snapshot.tunnels
     delete snapshot.software
     expect(monitoringAlerts(snapshot, now)).toEqual([])
+  })
+})
+
+describe('current sample and rejected settings', () => {
+  const sample = (at: string): HistoryPoint => ({
+    at,
+    cpu_percent: 1,
+    memory_percent: 2,
+    disk_percent: 3,
+  })
+  it('appends only a newer current sample to the recorded series', () => {
+    const recorded = [sample('2026-01-05T11:00:00Z'), sample('2026-01-05T11:01:00Z')]
+    const current = sample('2026-01-05T11:02:00Z')
+    expect(withCurrentSample(undefined, current)).toEqual([current])
+    expect(withCurrentSample([], current)).toEqual([current])
+    expect(withCurrentSample(recorded, current)).toEqual([...recorded, current])
+    expect(withCurrentSample(recorded, recorded[1])).toBe(recorded)
+    expect(withCurrentSample(recorded, recorded[0])).toBe(recorded)
+  })
+  it('links rejected panel settings to the Settings view', () => {
+    const snapshot = demoTelemetry(now)
+    expect(monitoringIssues(snapshot, now).some((issue) => issue.page === 'settings')).toBe(false)
+    snapshot.config_error = 'Example problem'
+    expect(monitoringIssues(snapshot, now)).toContainEqual({
+      id: 'settings',
+      message: 'Panel settings were rejected; the collector is using the configuration file.',
+      page: 'settings',
+      severity: 'warning',
+    })
   })
 })
 

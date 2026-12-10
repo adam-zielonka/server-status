@@ -141,11 +141,17 @@ func (s sampler) softwareTool(ctx context.Context, tool SoftwareTool, now time.T
 	if source := softwareSourceURL(tool); source != "" {
 		entry["source_url"] = source
 	}
-	args := []string{tool.Executable, "--version"}
+	// Only programs registered in the root-owned configuration are executed,
+	// and only to print their version.
+	args := []string{s.command(tool.Command), "--version"}
 	if tool.Kind == "go" || tool.VersionCommand == "version" {
 		args[1] = "version"
 	}
-	output, err := s.query(ctx, args, 5*time.Second, map[string]string{"NO_COLOR": "1"})
+	var output []byte
+	err := errQuery
+	if args[0] != "" {
+		output, err = s.query(ctx, args, 5*time.Second, map[string]string{"NO_COLOR": "1"})
+	}
 	if err != nil {
 		entry["error"] = "Installed version unavailable"
 		return entry
@@ -172,7 +178,7 @@ func (s sampler) aptTool(ctx context.Context, tool SoftwareTool, now time.Time) 
 	entry := row{"name": tool.Name, "source": "apt", "channel": "distribution", "status": "unknown", "checked_at": iso(now), "installed_version": nil, "available_version": nil}
 	fail := func() row { entry["error"] = "APT package version query failed"; return entry }
 	env := map[string]string{"LC_ALL": "C"}
-	body, err := s.query(ctx, []string{"/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}\t${Version}", tool.Package}, 5*time.Second, env)
+	body, err := s.query(ctx, []string{s.command("dpkg-query"), "-W", "-f=${db:Status-Status}\t${Version}", tool.Package}, 5*time.Second, env)
 	if err != nil {
 		return fail()
 	}
@@ -182,7 +188,7 @@ func (s sampler) aptTool(ctx context.Context, tool SoftwareTool, now time.Time) 
 	}
 	installed := parts[1]
 	entry["installed_version"] = installed
-	body, err = s.query(ctx, []string{"/usr/bin/apt-cache", "policy", tool.Package}, 5*time.Second, env)
+	body, err = s.query(ctx, []string{s.command("apt-cache"), "policy", tool.Package}, 5*time.Second, env)
 	if err != nil {
 		return fail()
 	}
@@ -200,11 +206,11 @@ func (s sampler) aptTool(ctx context.Context, tool SoftwareTool, now time.Time) 
 		entry["status"] = "current"
 		return entry
 	}
-	if _, err = s.query(ctx, []string{"/usr/bin/dpkg", "--compare-versions", installed, "lt", candidate}, 5*time.Second, env); err == nil {
+	if _, err = s.query(ctx, []string{s.command("dpkg"), "--compare-versions", installed, "lt", candidate}, 5*time.Second, env); err == nil {
 		entry["status"] = "update_available"
 		return entry
 	}
-	if _, err = s.query(ctx, []string{"/usr/bin/dpkg", "--compare-versions", installed, "ge", candidate}, 5*time.Second, env); err == nil {
+	if _, err = s.query(ctx, []string{s.command("dpkg"), "--compare-versions", installed, "ge", candidate}, 5*time.Second, env); err == nil {
 		entry["status"] = "current"
 		return entry
 	}
@@ -237,7 +243,7 @@ func (s sampler) aptUpdates(ctx context.Context, now time.Time) row {
 		}
 	}
 	entry["security_index_at"] = timeValue(index)
-	output, err := s.query(ctx, []string{"/usr/bin/apt", "list", "--upgradable"}, 15*time.Second, map[string]string{"LC_ALL": "C"})
+	output, err := s.query(ctx, []string{s.command("apt"), "list", "--upgradable"}, 15*time.Second, map[string]string{"LC_ALL": "C"})
 	if err != nil {
 		entry["error"] = "APT package query failed"
 		return entry
@@ -258,19 +264,21 @@ func (s sampler) aptUpdates(ctx context.Context, now time.Time) row {
 	}
 	return entry
 }
-func (s sampler) software(ctx context.Context, cfg *SoftwareConfig, previous any, now time.Time) any {
-	if cfg == nil {
+func (s sampler) software(ctx context.Context, cfg Software, interval int, previous any, now time.Time) any {
+	if !cfg.Enabled() {
 		return nil
 	}
-	keyBytes, _ := json.Marshal(cfg)
-	// Invalidate pre-link snapshots once, without changing the collection interval.
-	key := fmt.Sprintf("sources-v1:%x", sha256.Sum256(keyBytes))
+	// A changed tool list or executable invalidates the cached result.
+	resolved := make([]string, len(cfg.Tools))
+	for i, tool := range cfg.Tools {
+		resolved[i] = s.command(tool.Command)
+	}
+	keyBytes, _ := json.Marshal([]any{cfg, resolved})
+	key := fmt.Sprintf("v2:%x", sha256.Sum256(keyBytes))
 	old, ok := previous.(map[string]any)
-	if ok && text(old["config_hash"]) == key {
-		checked := timestamp(old["checked_at"])
-		if !checked.IsZero() && !checked.After(now) && now.Sub(checked) < time.Duration(cfg.interval())*time.Second {
-			return old
-		}
+	if ok && text(old["config_hash"]) == key && fresh(old["checked_at"], now, interval) {
+		old["interval_seconds"] = interval
+		return old
 	}
 
 	tools := make([]row, len(cfg.Tools))
@@ -309,5 +317,5 @@ func (s sampler) software(ctx context.Context, cfg *SoftwareConfig, previous any
 		updates = apt.(row)["updates"].([]row)
 	}
 	s.linkAPTSources(ctx, tools, cfg.Tools, updates)
-	return row{"config_hash": key, "checked_at": iso(now), "interval_seconds": cfg.interval(), "apt": apt, "tools": tools}
+	return row{"config_hash": key, "checked_at": iso(now), "interval_seconds": interval, "apt": apt, "tools": tools}
 }

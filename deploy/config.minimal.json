@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "server": {
+    "listen": "127.0.0.1:4000",
+    "secret": "replace-with-a-random-signing-secret",
+    "users": [
+      { "name": "example-user", "password": "replace-with-a-strong-password" }
+    ]
+  },
+  "collector": {
+    "data_dir": "/var/lib/server-status"
+  },
+  "monitoring": {
+    "ports": {
+      "hosts": ["127.0.0.1"],
+      "services": [
+        { "name": "SSH", "port": 22 },
+        { "name": "Server Status", "port": 4000 }
+      ]
+    }
+  }
+}

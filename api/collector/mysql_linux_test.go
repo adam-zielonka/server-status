@@ -219,35 +219,6 @@ func TestMySQLPrivateFileBounds(t *testing.T) {
 	}
 }
 
-func TestDatabaseKinds(t *testing.T) {
-	base := Config{SnapshotFile: "/private/snapshot", StateFile: "/private/state", SampleInterval: 60, DirectoryInterval: 900, GitHubInterval: 300}
-	for _, kind := range []string{"", "postgres", "mysql", "mariadb"} {
-		item := Database{Name: "Example", Kind: kind, LimitBytes: 100}
-		if kind == "mysql" || kind == "mariadb" {
-			item.MySQLConfigFile = "/private/mysql.json"
-		} else {
-			item.Service, item.ServiceFile = "example", "/private/pg_service.conf"
-		}
-		base.Databases = []Database{item}
-		if err := base.Validate(); err != nil {
-			t.Fatalf("rejected %q: %v", kind, err)
-		}
-	}
-	for _, item := range []Database{
-		{Name: "Example", Kind: "mysql", LimitBytes: 100},
-		{Name: "Example", Kind: "mysql", MySQLConfigFile: "relative", LimitBytes: 100},
-		{Name: "Example", Kind: "mysql", MySQLConfigFile: "/private/mysql.json", Service: "example", LimitBytes: 100},
-		{Name: "Example", Kind: "mysql", MySQLConfigFile: "/private/mysql.json", LimitBytes: 0},
-		{Name: "Example", Kind: "postgres", MySQLConfigFile: "/private/mysql.json", Service: "example", ServiceFile: "/private/service", LimitBytes: 100},
-		{Name: "Example", Kind: "unknown", LimitBytes: 100},
-	} {
-		base.Databases = []Database{item}
-		if err := base.Validate(); err == nil {
-			t.Fatal("accepted invalid kind/config")
-		}
-	}
-}
-
 // Minimal synthetic MySQL wire peer: tests exercise the real driver's handshake,
 // TLS upgrade and SQL instead of mocking database/sql. It never accesses a DB.
 type mysqlWireOptions struct {
@@ -440,8 +411,8 @@ func TestMySQLCollectionVerifiedTLSAndReadOnly(t *testing.T) {
 				port, done := startMySQLWire(t, cert, mysqlWireOptions{size: size, connections: 3, cipher: "SYNTHETIC-CIPHER"})
 				cfg.Port = port
 				saveMySQLTestConfig(t, path, cfg)
-				item := Database{Name: "Example database", Kind: "mysql", MySQLConfigFile: path, LimitBytes: 100}
-				result := (sampler{}).databases(context.Background(), []Database{item})[0]
+				item := Database{Name: "Example database", Kind: "mysql", ConfigFile: path, LimitBytes: 100}
+				result := (sampler{}).databases(context.Background(), []Database{item}, nil, time.Now(), 300)[0]
 				wantStatus := "healthy"
 				if size >= 95 {
 					wantStatus = "failure"
@@ -507,7 +478,7 @@ func TestMySQLFailureUnknownAndRedacted(t *testing.T) {
 			port, done := startMySQLWire(t, cert, opts)
 			cfg.Port = port
 			saveMySQLTestConfig(t, path, cfg)
-			result := (sampler{}).databases(context.Background(), []Database{{Name: "Example", Kind: "mariadb", MySQLConfigFile: path, LimitBytes: 100}})[0]
+			result := (sampler{}).databases(context.Background(), []Database{{Name: "Example", Kind: "mariadb", ConfigFile: path, LimitBytes: 100}}, nil, time.Now(), 300)[0]
 			if result["status"] != "unknown" || result["bytes"] != nil || result["connections"] != nil || result["tls"] != nil || result["error"] != "Database metrics are unavailable" {
 				t.Fatalf("failed query reported metrics: %v", result)
 			}

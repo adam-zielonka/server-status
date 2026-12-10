@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,8 @@ FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE <>
 WHERE DB = DATABASE() AND USER = (SELECT USER FROM information_schema.PROCESSLIST WHERE ID = CONNECTION_ID())`
 	mysqlTLSQuery = `SHOW SESSION STATUS LIKE 'Ssl_cipher'`
 )
+
+var hostPattern = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}$`)
 
 // Private input only: never serialize this structure into telemetry or logs.
 type mysqlPrivateConfig struct {

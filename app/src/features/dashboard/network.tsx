@@ -185,7 +185,7 @@ export function NetworkPage({ snapshot, now }: { snapshot?: TelemetrySnapshot; n
           ) : (
             <EmptyState
               title="Tailscale monitoring is not enabled"
-              description="Enable the Tailscale source in the optional collector configuration."
+              description="Enable the Tailscale source in Settings."
             />
           )}
         </TelemetryCard>

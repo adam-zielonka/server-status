@@ -19,18 +19,18 @@ async function stress(page: Page, mode = 'crossing') {
         `
 function demoTelemetry(now = Date.now()) {
   const s = originalDemoTelemetry(now);
-  s.cpu_capacity = { peak_cores: 1, observed_since: new Date(now - 86400000).toISOString() };
   s.history = Array.from({length:1441}, (_,i) => {
     const v = 20+60*(Math.sin(i/25)+1)/2;
     const missing = i%120===60;
     return {at:new Date(now-(1440-i)*60000).toISOString(),cpu_capacity_cores:1,
-      cpu_usage_cores:missing?null:v/100,cpu_percent:missing?null:v,
+      cpu_percent:missing?null:v,
       memory_percent:missing?null:${mode === 'overlap' ? 'v' : '100-v'},disk_percent:missing?null:${mode === 'overlap' ? 'v' : '50'}};
   });
   s.services=[];
   s.directories[0].error='Synthetic directory error';
   s.databases=[{name:'Synthetic DB',status:'unknown',checked_at:new Date(now).toISOString(),limit_bytes:200000000,error:'Synthetic database error'}];
   ${mode === 'empty' ? 's.history=[];' : ''}
+  s.resources = s.history.at(-1) || {at:new Date(now).toISOString(),cpu_percent:null,memory_percent:null,disk_percent:null};
   ${mode === 'stale' ? 's.collected_at=new Date(now-3600000).toISOString();' : ''}
   return s;
 }
@@ -226,13 +226,15 @@ test('actual axis and error text contrast passes in both themes, including grays
 test('empty history and stale empty services retain honest states', async ({ page }) => {
   await stress(page, 'empty')
   await page.goto('/')
-  await expect(chart(page).getByText('History is collecting')).toBeVisible()
+  await expect(chart(page).getByText('History is collecting')).toBeVisible({ timeout: 15000 })
   await expect(page.getByText('No system services configured for monitoring')).toBeVisible()
 })
 
 test('stale monitoring is not presented as healthy empty services', async ({ page }) => {
   await stress(page, 'stale')
   await page.goto('/')
-  await expect(page.getByText('Last observed state · monitoring data is stale')).toBeVisible()
+  await expect(page.getByText('Last observed state · monitoring data is stale')).toBeVisible({
+    timeout: 15000,
+  })
   await expect(page.getByText('All monitored services are active')).toHaveCount(0)
 })

@@ -80,7 +80,7 @@ func collectTunnels(ctx context.Context, items []Tunnel) []row {
 		if hosts == nil {
 			hosts = []string{}
 		}
-		entry := row{"name": item.Name, "hostnames": hosts, "status": "unknown", "checked_at": iso(time.Now()), "expected_connections": item.expected()}
+		entry := row{"name": item.Name, "hostnames": hosts, "status": "unknown", "checked_at": iso(time.Now()), "expected_connections": item.ExpectedConnections}
 		status, body, err := tunnelHTTP(ctx, client, item.MetricsPort, "/metrics")
 		metrics, parseErr := tunnelMetrics(body)
 		if err != nil || status != 200 || parseErr != nil {
@@ -99,7 +99,7 @@ func collectTunnels(ctx context.Context, items []Tunnel) []row {
 			status := "degraded"
 			if ready == 503 || connections == 0 {
 				status = "failure"
-			} else if connections >= float64(item.expected()) {
+			} else if connections >= float64(item.ExpectedConnections) {
 				status = "healthy"
 			}
 			entry["status"] = status

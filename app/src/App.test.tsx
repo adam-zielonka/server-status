@@ -46,9 +46,17 @@ beforeEach(() => {
         return new Response(JSON.stringify({ errors: ['Source unavailable'] }), { status: 500 })
       if (endpoint === 'auth')
         return new Response(JSON.stringify({ data: { token: 'test-session' } }))
-      if (endpoint === 'telemetry') {
+      if (endpoint === 'telemetry' || endpoint === 'history') {
         const telemetry = demoTelemetry()
         updateSnapshot(telemetry)
+        // The server reports the newest recorded sample as the current one.
+        telemetry.resources = telemetry.history.at(-1) ?? {
+          ...telemetry.resources,
+          cpu_percent: null,
+          memory_percent: null,
+          disk_percent: null,
+        }
+        if (endpoint === 'history') return new Response(JSON.stringify({ data: telemetry.history }))
         if (databaseMonitoring)
           telemetry.databases = [
             {
@@ -197,12 +205,10 @@ describe('dashboard features', () => {
   })
   it('shows the same CPU utilization as alerts without peak scaling', async () => {
     updateSnapshot = (s) => {
-      s.cpu_capacity = { peak_cores: 4, observed_since: s.history[0].at }
       s.history = [
         {
           at: new Date().toISOString(),
           cpu_percent: 96,
-          cpu_usage_cores: 1.92,
           cpu_capacity_cores: 2,
           memory_percent: 20,
           disk_percent: 30,
@@ -221,7 +227,6 @@ describe('dashboard features', () => {
   })
   it.each([0, 20, 120, null])('shows CPU sample %s without peak metadata', async (cpu) => {
     updateSnapshot = (s) => {
-      delete s.cpu_capacity
       s.history.at(-1)!.cpu_percent = cpu
     }
     signedIn()
@@ -322,6 +327,39 @@ describe('dashboard features', () => {
     expect(screen.queryByText('Agent tasks')).not.toBeInTheDocument()
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/vhosts'))).toBe(false)
     expect(window.location.hash).toBe('#tasks')
+  })
+  it('requests recorded history only for the views that chart it', async () => {
+    const user = userEvent.setup()
+    const requested = (endpoint: string) =>
+      vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith(`/${endpoint}`)).length
+    signedIn()
+    window.history.replaceState(null, '', '#processes')
+    render(<App />)
+    await screen.findByRole('textbox', { name: 'Search processes' })
+    expect(screen.getByText(/CPU averaged over the last 1 minute/)).toBeInTheDocument()
+    expect(requested('telemetry')).toBeGreaterThan(0)
+    expect(requested('history')).toBe(0)
+    await user.click(navigation().getByRole('link', { name: 'Storage' }))
+    await screen.findByText('Directory growth')
+    await waitFor(() => expect(requested('history')).toBe(1))
+    expect(await screen.findAllByText(/^\+\d/)).toHaveLength(2)
+  })
+  it('opens Settings from navigation and from a rejected-settings issue', async () => {
+    updateSnapshot = (snapshot) => {
+      snapshot.config_error = 'Example problem'
+    }
+    const user = userEvent.setup()
+    signedIn()
+    render(<App />)
+    const issues = await screen.findByRole('region', { name: 'Monitoring issues' })
+    await user.click(within(issues).getByRole('link', { name: /Panel settings were rejected/ }))
+    expect(screen.getByRole('heading', { name: 'Settings', level: 1 })).toHaveFocus()
+    expect(await screen.findByText('Using the configuration file')).toBeInTheDocument()
+    expect(window.location.hash).toBe('#settings')
+    expect(document.title).toBe('Settings · Server Status')
+    await user.click(navigation().getByRole('link', { name: 'Overview' }))
+    await user.click(navigation().getByRole('link', { name: /Settings/ }))
+    expect(await screen.findByRole('heading', { name: 'Listening ports' })).toBeInTheDocument()
   })
   it('filters processes and switches between CPU and memory sorting', async () => {
     const user = userEvent.setup()

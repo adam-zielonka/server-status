@@ -119,7 +119,11 @@ func processName(p process) any {
 	}
 	return nullable(p.Name)
 }
-func topProcesses(first, second map[int]process, elapsed, ticks float64) row {
+
+// topProcesses lists every observed process and group once, largest resident
+// memory first. CPU is the average since the earlier counters; without a
+// baseline for a process (or at all) its CPU is unknown, never zero.
+func topProcesses(first map[int]ticked, second map[int]process, elapsed, ticks float64) row {
 	pids := make([]int, 0, len(second))
 	for pid := range second {
 		pids = append(pids, pid)
@@ -221,16 +225,19 @@ func topProcesses(first, second map[int]process, elapsed, ticks float64) row {
 	for _, g := range groups {
 		groupRows = append(groupRows, g)
 	}
-	ranked := func(items []row, key string) []row {
-		out := append([]row{}, items...)
-		sort.Slice(out, func(i, j int) bool {
-			a, b := numeric(out[i][key]), numeric(out[j][key])
+	byMemory := func(items []row) []row {
+		sort.Slice(items, func(i, j int) bool {
+			a, b := numeric(items[i]["rss_bytes"]), numeric(items[j]["rss_bytes"])
 			if a == b {
-				return numeric(out[i]["pid"]) < numeric(out[j]["pid"])
+				return numeric(items[i]["pid"]) < numeric(items[j]["pid"])
 			}
 			return a > b
 		})
-		return out
+		return items
 	}
-	return row{"top_cpu": ranked(processRows, "cpu_percent"), "top_memory": ranked(processRows, "rss_bytes"), "groups_cpu": ranked(groupRows, "cpu_percent"), "groups_memory": ranked(groupRows, "rss_bytes"), "sample_seconds": math.Round(elapsed*100) / 100, "cpu_basis": "100% equals one logical CPU"}
+	var sampled any
+	if elapsed > 0 {
+		sampled = math.Round(elapsed*100) / 100
+	}
+	return row{"items": byMemory(processRows), "groups": byMemory(groupRows), "sample_seconds": sampled, "cpu_basis": "100% equals one logical CPU"}
 }

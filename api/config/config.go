@@ -1,3 +1,13 @@
+// Package config loads the single configuration file shared by the HTTP
+// service and the collector.
+//
+// The file has three sections with different owners:
+//
+//   - server and collector are managed only in the root-owned file. They hold
+//     credentials, the listener, storage locations and the registry of programs
+//     the collector may execute.
+//   - monitoring describes what is observed. The dashboard's settings panel may
+//     replace it, but it can only refer to registered programs by name.
 package config
 
 import (
@@ -5,237 +15,382 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net"
-	"net/netip"
+	"io"
 	"os"
+	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"sync/atomic"
-	"unicode"
 )
+
+// Version is the configuration file format described in docs/configuration.md.
+const Version = 2
 
 const (
 	DefaultSessionTTLSeconds = 43200
 	MinSessionTTLSeconds     = 300
 	MaxSessionTTLSeconds     = 604800
+
+	maxConfigBytes = 256 * 1024
 )
 
-type ServerConfig struct {
-	Listen        Listen     `json:"listen"`
-	Auth          ServerAuth `json:"auth"`
-	Services      []Service  `json:"services"`
-	Hosts         []string   `json:"hosts"`
-	TelemetryFile string     `json:"telemetry_file"`
+type Config struct {
+	Version    int        `json:"version"`
+	Server     Server     `json:"server"`
+	Collector  Collector  `json:"collector"`
+	Monitoring Monitoring `json:"monitoring"`
 }
 
-type Listen struct {
-	Host string `json:"host"`
+type Server struct {
+	Listen            string `json:"listen"`
+	SessionTTLSeconds int    `json:"session_ttl_seconds,omitempty"`
+	Secret            string `json:"secret"`
+	Users             []User `json:"users"`
+}
+
+type User struct {
+	Name     string `json:"name"`
+	Password string `json:"password"`
+}
+
+// Collector holds deployment facts that must match the installed units. An
+// empty DataDir means the collector is not installed: the API then serves host
+// metrics and port checks only.
+type Collector struct {
+	DataDir               string `json:"data_dir,omitempty"`
+	SampleIntervalSeconds int    `json:"sample_interval_seconds,omitempty"`
+	GitHubConfigDir       string `json:"github_config_dir,omitempty"`
+	// Commands maps a symbolic name to a trusted absolute executable. Entries
+	// replace or extend DefaultCommands; software checks refer to them by name.
+	Commands map[string]string `json:"commands,omitempty"`
+}
+
+type Monitoring struct {
+	Ports            Ports         `json:"ports"`
+	Intervals        Intervals     `json:"intervals"`
+	CPUCapacityCores *float64      `json:"cpu_capacity_cores,omitempty"`
+	Tailscale        bool          `json:"tailscale"`
+	Services         []Unit        `json:"services"`
+	Directories      []Directory   `json:"directories"`
+	Tasks            []Job         `json:"tasks"`
+	Databases        []Database    `json:"databases"`
+	Tunnels          []Tunnel      `json:"tunnels"`
+	BackupStores     []BackupStore `json:"backup_stores"`
+	Software         Software      `json:"software"`
+}
+
+// Ports are TCP connection checks made by the HTTP service on request.
+type Ports struct {
+	Hosts    []string      `json:"hosts"`
+	Services []PortService `json:"services"`
+}
+
+type PortService struct {
+	Name string `json:"name"`
 	Port int    `json:"port"`
 }
 
-type ServerAuth struct {
-	Users             []ServerUser `json:"users"`
-	Secret            string       `json:"secret"`
-	SessionTTLSeconds int          `json:"session_ttl_seconds,omitempty"`
+// Intervals bound how often slower sources are refreshed. Fast local sources
+// are read on every collector run.
+type Intervals struct {
+	DirectoriesSeconds int `json:"directories_seconds"`
+	RemoteSeconds      int `json:"remote_seconds"`
+	SoftwareSeconds    int `json:"software_seconds"`
 }
 
-type ServerUser struct {
+type Unit struct {
 	Name string `json:"name"`
-	Pass string `json:"pass"`
+	Unit string `json:"unit,omitempty"`
+	User string `json:"user,omitempty"`
 }
 
-type Service struct {
+type Directory struct {
 	Name string `json:"name"`
-	Port string `json:"port"`
+	Path string `json:"path"`
 }
 
-var config atomic.Pointer[ServerConfig]
+type Job struct {
+	Unit
+	Kind          string `json:"kind"`
+	Category      string `json:"category,omitempty"`
+	Timer         string `json:"timer,omitempty"`
+	Repository    string `json:"repository,omitempty"`
+	Workflow      string `json:"workflow,omitempty"`
+	MaxAgeSeconds int    `json:"max_age_seconds"`
+}
 
-func Initialize(path string) error {
-	loaded, err := Load(path)
-	if err != nil {
-		return err
+type Database struct {
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Service     string `json:"service,omitempty"`
+	ServiceFile string `json:"service_file,omitempty"`
+	ConfigFile  string `json:"config_file,omitempty"`
+	LimitBytes  int64  `json:"limit_bytes"`
+}
+
+type Tunnel struct {
+	Name                string   `json:"name"`
+	Hostnames           []string `json:"hostnames"`
+	MetricsPort         int      `json:"metrics_port"`
+	ExpectedConnections int      `json:"expected_connections"`
+}
+
+// BackupStore reads sanitized measurements from a separate backup checker.
+// The collector never receives remote credentials or runs backup operations.
+type BackupStore struct {
+	Name          string `json:"name"`
+	StatusFile    string `json:"status_file"`
+	MaxAgeSeconds int    `json:"max_age_seconds"`
+}
+
+type Software struct {
+	APT   bool           `json:"apt"`
+	Tools []SoftwareTool `json:"tools"`
+}
+
+type SoftwareTool struct {
+	Name           string `json:"name"`
+	Kind           string `json:"kind"`
+	Command        string `json:"command,omitempty"`
+	Package        string `json:"package,omitempty"`
+	Repository     string `json:"repository,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+	VersionCommand string `json:"version_command,omitempty"`
+}
+
+// Enabled reports whether any software check is configured.
+func (s Software) Enabled() bool { return s.APT || len(s.Tools) > 0 }
+
+// DefaultCommands are explicit rather than searched through the privileged
+// process's PATH. The file's collector.commands may override or extend them.
+var DefaultCommands = map[string]string{
+	"systemctl": "/usr/bin/systemctl", "runuser": "/usr/sbin/runuser",
+	"du": "/usr/bin/du", "gh": "/usr/bin/gh", "psql": "/usr/bin/psql",
+	"tailscale": "/usr/bin/tailscale", "systemd-detect-virt": "/usr/bin/systemd-detect-virt",
+	"apt": "/usr/bin/apt", "apt-cache": "/usr/bin/apt-cache",
+	"dpkg": "/usr/bin/dpkg", "dpkg-query": "/usr/bin/dpkg-query",
+}
+
+// CommandRegistry returns the effective name-to-executable map.
+func (c Collector) CommandRegistry() map[string]string {
+	registry := make(map[string]string, len(DefaultCommands)+len(c.Commands))
+	for name, path := range DefaultCommands {
+		registry[name] = path
 	}
-	config.Store(loaded)
-	return nil
+	for name, path := range c.Commands {
+		registry[name] = path
+	}
+	return registry
 }
 
-// Load validates configuration without changing the running server's settings.
-func Load(path string) (*ServerConfig, error) {
+// Enabled reports whether a collector data directory is configured.
+func (c Collector) Enabled() bool { return c.DataDir != "" }
+
+func (c Collector) SnapshotFile() string { return filepath.Join(c.DataDir, "telemetry.json") }
+func (c Collector) HistoryFile() string  { return filepath.Join(c.DataDir, "history.ndjson") }
+func (c Collector) StateFile() string    { return filepath.Join(c.DataDir, "state.json") }
+func (c Collector) LockFile() string     { return filepath.Join(c.DataDir, "collector.lock") }
+
+// PanelFile is written by the unprivileged HTTP service and only read by the
+// collector, which treats it as untrusted input.
+func (c Collector) PanelFile() string {
+	return filepath.Join(c.DataDir, "panel", "monitoring.json")
+}
+
+// Load reads and validates a configuration file. Errors name fields but never
+// repeat supplied values, since the file holds credentials.
+func Load(path string) (*Config, error) {
 	if path == "" {
 		path = "config.json"
 	}
-
-	b, err := os.ReadFile(path)
+	body, err := readRegular(path, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read config file")
+		return nil, errors.New("configuration file could not be read")
 	}
-
-	// The shape check also rejects duplicate/case-ambiguous keys and null scalar
-	// fields, which encoding/json otherwise silently accepts. Never report input
-	// values (including unknown field names), since configuration holds secrets.
-	if !validJSONShape(b, apiConfigShape) {
-		return nil, fmt.Errorf("failed to parse config file: expected a JSON object with known fields and valid field types")
+	cfg := &Config{}
+	if err := decodeStrict(body, cfg); err != nil {
+		if legacyShape(body) {
+			return nil, errors.New("configuration uses the 5.x format; convert it with: server-status config migrate")
+		}
+		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
-	loaded := &ServerConfig{Auth: ServerAuth{SessionTTLSeconds: DefaultSessionTTLSeconds}}
-	// external was retired in 4.6. It remains explicitly ignored for migration.
-	wire := struct {
-		*ServerConfig
-		External json.RawMessage `json:"external"`
-	}{ServerConfig: loaded}
-	decoder := json.NewDecoder(bytes.NewReader(b))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&wire); err != nil {
-		return nil, fmt.Errorf("failed to parse config file: expected valid field types")
+	if cfg.Version != Version {
+		return nil, fmt.Errorf("invalid configuration: version must be %d", Version)
 	}
-	if err := loaded.validate(); err != nil {
-		return nil, err
+	cfg.normalize()
+	if problems := cfg.Validate(); len(problems) > 0 {
+		return nil, fmt.Errorf("invalid configuration: %s", summarize(problems))
 	}
-	return loaded, nil
+	return cfg, nil
 }
 
-func (c *ServerConfig) validate() error {
-	if c.Listen.Port < 1 || c.Listen.Port > 65535 {
-		return fmt.Errorf("listen port must be between 1 and 65535")
+func summarize(problems []string) string {
+	const shown = 5
+	if len(problems) > shown {
+		return fmt.Sprintf("%s; and %d more", strings.Join(problems[:shown], "; "), len(problems)-shown)
 	}
-	if c.Listen.Host != "" && !validHost(c.Listen.Host) {
-		return fmt.Errorf("listen host must be an IP address or hostname without a port")
+	return strings.Join(problems, "; ")
+}
+
+// readRegular bounds input and refuses devices and pipes. Untrusted files are
+// additionally opened without following a final symbolic link.
+func readRegular(path string, untrusted bool) ([]byte, error) {
+	f, err := openFile(path, untrusted)
+	if err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(c.Auth.Secret) == "" {
-		return fmt.Errorf("auth secret is required")
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
 	}
-	if c.Auth.SessionTTLSeconds < MinSessionTTLSeconds || c.Auth.SessionTTLSeconds > MaxSessionTTLSeconds {
-		return fmt.Errorf("auth session_ttl_seconds must be between 300 and 604800")
+	body, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil || len(body) > maxConfigBytes {
+		return nil, errors.New("file is unreadable or too large")
 	}
-	if len(c.Auth.Users) == 0 {
-		return fmt.Errorf("at least one user is required")
+	return body, nil
+}
+
+// decodeStrict rejects what encoding/json silently tolerates: unknown,
+// duplicate and case-variant keys, and trailing data.
+func decodeStrict(body []byte, target any) error {
+	if !strictJSON(body) {
+		return errors.New("expected one JSON object with unique lowercase field names")
 	}
-	names := map[string]bool{}
-	for _, user := range c.Auth.Users {
-		if !validName(user.Name) || strings.Contains(user.Name, ":") || names[user.Name] {
-			return fmt.Errorf("user names must be nonblank, unique, without colons, control characters or surrounding whitespace")
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		var mismatch *json.UnmarshalTypeError
+		// Map keys are supplied by the file; only schema field names are echoed.
+		if errors.As(err, &mismatch) && mismatch.Field != "" && !strings.HasPrefix(mismatch.Field, "collector.commands") {
+			return fmt.Errorf("%s: wrong value type", mismatch.Field)
 		}
-		if user.Pass == "" {
-			return fmt.Errorf("user passwords must be nonempty")
-		}
-		names[user.Name] = true
-	}
-	names = map[string]bool{}
-	for _, service := range c.Services {
-		if !validName(service.Name) || names[service.Name] {
-			return fmt.Errorf("service names must be nonblank, unique and without control characters or surrounding whitespace")
-		}
-		port, err := strconv.Atoi(service.Port)
-		if err != nil || port < 1 || port > 65535 || strings.IndexFunc(service.Port, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
-			return fmt.Errorf("service ports must be numeric and between 1 and 65535")
-		}
-		names[service.Name] = true
-	}
-	for _, host := range c.Hosts {
-		if !validHost(host) {
-			return fmt.Errorf("hosts must be IP addresses or hostnames without ports")
-		}
-	}
-	if strings.TrimSpace(c.TelemetryFile) != c.TelemetryFile || strings.IndexFunc(c.TelemetryFile, unicode.IsControl) >= 0 {
-		return fmt.Errorf("telemetry_file must not contain control characters or surrounding whitespace")
+		return errors.New("unknown field or wrong value type")
 	}
 	return nil
 }
 
-func validName(name string) bool {
-	return name != "" && strings.TrimSpace(name) == name && strings.IndexFunc(name, unicode.IsControl) < 0
+func (c *Config) normalize() {
+	if c.Server.SessionTTLSeconds == 0 {
+		c.Server.SessionTTLSeconds = DefaultSessionTTLSeconds
+	}
+	if c.Collector.SampleIntervalSeconds == 0 {
+		c.Collector.SampleIntervalSeconds = 60
+	}
+	c.Monitoring.normalize()
 }
 
-func validHost(host string) bool {
-	if host == "" || strings.TrimSpace(host) != host {
-		return false
+// normalize fills defaults so the file, the panel and the collector all see
+// the same explicit values.
+func (m *Monitoring) normalize() {
+	if m.Intervals.DirectoriesSeconds == 0 {
+		m.Intervals.DirectoriesSeconds = 900
 	}
-	if address, err := netip.ParseAddr(host); err == nil {
-		return address.Zone() == "" || (address.Is6() && validName(address.Zone()) && !strings.ContainsAny(address.Zone(), "/\\%[]:"))
+	if m.Intervals.RemoteSeconds == 0 {
+		m.Intervals.RemoteSeconds = 300
 	}
-	// Accept ASCII DNS names (including localhost and a terminal root dot)
-	// without resolving them or requiring network access during config checks.
-	host = strings.TrimSuffix(host, ".")
-	if len(host) == 0 || len(host) > 253 || strings.Contains(host, ":") {
-		return false
+	if m.Intervals.SoftwareSeconds == 0 {
+		m.Intervals.SoftwareSeconds = 21600
 	}
-	for _, label := range strings.Split(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
+	m.Ports.Hosts = present(m.Ports.Hosts)
+	m.Ports.Services = present(m.Ports.Services)
+	m.Services = present(m.Services)
+	m.Directories = present(m.Directories)
+	m.Tasks = present(m.Tasks)
+	m.Databases = present(m.Databases)
+	m.Tunnels = present(m.Tunnels)
+	m.BackupStores = present(m.BackupStores)
+	m.Software.Tools = present(m.Software.Tools)
+	for i := range m.Tasks {
+		if m.Tasks[i].Category == "" {
+			m.Tasks[i].Category = "maintenance"
 		}
-		for _, char := range label {
-			if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-') {
-				return false
-			}
+		if m.Tasks[i].MaxAgeSeconds == 0 {
+			m.Tasks[i].MaxAgeSeconds = 86400
 		}
 	}
-	return true
-}
-
-// GetAuthSettings returns one coherent snapshot for authentication and key
-// derivation, even if Initialize replaces the settings concurrently.
-func GetAuthSettings() ServerAuth {
-	if current := config.Load(); current != nil {
-		settings := current.Auth
-		settings.Users = slices.Clone(settings.Users)
-		return settings
+	for i := range m.Databases {
+		if m.Databases[i].Kind == "" {
+			m.Databases[i].Kind = "postgres"
+		}
 	}
-	return ServerAuth{}
+	for i := range m.Tunnels {
+		m.Tunnels[i].Hostnames = present(m.Tunnels[i].Hostnames)
+		if m.Tunnels[i].ExpectedConnections == 0 {
+			m.Tunnels[i].ExpectedConnections = 4
+		}
+	}
 }
 
-func (settings ServerAuth) FindUser(name string) (ServerUser, error) {
-	for _, user := range settings.Users {
+// present keeps empty lists as [] in JSON, which the panel edits in place.
+func present[T any](items []T) []T {
+	if items == nil {
+		return []T{}
+	}
+	return items
+}
+
+// Clone returns a deep copy, so callers may hold it across later saves.
+func (m Monitoring) Clone() Monitoring {
+	next := m
+	if m.CPUCapacityCores != nil {
+		capacity := *m.CPUCapacityCores
+		next.CPUCapacityCores = &capacity
+	}
+	next.Ports.Hosts = slices.Clone(m.Ports.Hosts)
+	next.Ports.Services = slices.Clone(m.Ports.Services)
+	next.Services = slices.Clone(m.Services)
+	next.Directories = slices.Clone(m.Directories)
+	next.Tasks = slices.Clone(m.Tasks)
+	next.Databases = slices.Clone(m.Databases)
+	next.BackupStores = slices.Clone(m.BackupStores)
+	next.Software.Tools = slices.Clone(m.Software.Tools)
+	next.Tunnels = slices.Clone(m.Tunnels)
+	for i := range next.Tunnels {
+		next.Tunnels[i].Hostnames = slices.Clone(next.Tunnels[i].Hostnames)
+	}
+	return next
+}
+
+func (s Server) FindUser(name string) (User, error) {
+	for _, user := range s.Users {
 		if user.Name == name {
 			return user, nil
 		}
 	}
-	return ServerUser{}, fmt.Errorf("user not found")
+	return User{}, errors.New("user not found")
 }
 
-func (settings ServerAuth) CheckPassword(name, pass string) error {
-	user, err := settings.FindUser(name)
-	if err != nil || pass == "" {
-		return fmt.Errorf("invalid credentials")
+func (s Server) CheckPassword(name, password string) error {
+	user, err := s.FindUser(name)
+	if err != nil || password == "" {
+		return errors.New("invalid credentials")
 	}
 	// Compare fixed-size digests so password length does not affect comparison.
-	expected, supplied := sha256.Sum256([]byte(user.Pass)), sha256.Sum256([]byte(pass))
+	expected, supplied := sha256.Sum256([]byte(user.Password)), sha256.Sum256([]byte(password))
 	if subtle.ConstantTimeCompare(expected[:], supplied[:]) != 1 {
-		return fmt.Errorf("invalid credentials")
+		return errors.New("invalid credentials")
 	}
 	return nil
 }
 
-func FindUser(name string) (ServerUser, error) {
-	return GetAuthSettings().FindUser(name)
-}
-
-func FindUserAndCheckPassword(name string, pass string) error {
-	return GetAuthSettings().CheckPassword(name, pass)
-}
-
-func GetAuthSecret() []byte {
-	return []byte(GetAuthSettings().Secret)
-}
-
-func GetListenAddress() string {
-	if current := config.Load(); current != nil {
-		return net.JoinHostPort(current.Listen.Host, strconv.Itoa(current.Listen.Port))
+// legacyShape recognizes 5.x API or collector files to give a useful hint.
+func legacyShape(body []byte) bool {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(body, &keys) != nil {
+		return false
 	}
-	return "localhost:4000"
+	for _, key := range []string{"auth", "snapshot_file", "telemetry_file"} {
+		if _, ok := keys[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
-func GetServicesAndHosts() ([]Service, []string) {
-	if current := config.Load(); current != nil {
-		return slices.Clone(current.Services), slices.Clone(current.Hosts)
+func openFile(path string, untrusted bool) (*os.File, error) {
+	if untrusted {
+		return openNoFollow(path)
 	}
-	return []Service{}, []string{}
-}
-
-func GetTelemetryFile() string {
-	if current := config.Load(); current != nil {
-		return current.TelemetryFile
-	}
-	return ""
+	return os.Open(path)
 }

@@ -179,7 +179,7 @@ export function TasksPage({ snapshot, now }: { snapshot?: TelemetrySnapshot; now
         ) : (
           <EmptyState
             title="No tasks configured"
-            description="Add systemd tasks or GitHub Actions workflows to the private collector configuration."
+            description="Add systemd tasks or GitHub Actions workflows in Settings."
           />
         )}
       </TelemetryCard>
