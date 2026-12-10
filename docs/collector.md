@@ -16,7 +16,7 @@ metrics.
 A run takes one reading and exits: it does not wait to sample CPU, keeps no
 process in memory between runs, reads all systemd units with one call per
 service manager and rewrites the history file only once an hour. On a small
-container a run costs a few hundredths of a CPU-second.
+container a run costs under a tenth of a CPU-second.
 
 ## Privacy boundaries
 
