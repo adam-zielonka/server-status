@@ -101,7 +101,8 @@ within their list, because retained observations are matched by name.
 | `directories[]` | `{ "name", "path" }`, measured with `du -sx`. |
 | `tasks[]` | Scheduled work. `kind: "systemd"` with `unit`, optional `user` and `timer`; or `kind: "github"` with `repository` (`owner/repo`) and `workflow`. Optional `category` (default `maintenance`; `backup` groups backups) and `max_age_seconds` (default 86400) after which a task without a success is overdue. |
 | `databases[]` | Capacity checks with `name` and `limit_bytes`. `kind: "postgres"` (default) with libpq `service` and `service_file`; `kind: "mysql"` or `"mariadb"` with `config_file`. See the [collector guide](collector.md#database-capacity). |
-| `tunnels[]` | Local cloudflared connectors: `{ "name", "hostnames", "metrics_port", "expected_connections"? }` (default 4). |
+| `tunnels[]` | Local cloudflared connectors: `{ "name", "hostnames", "metrics_port", "expected_connections"? }` (default 4). Empty `hostnames` are read from the connector. |
+| `discover_tunnels` | `true` adds running cloudflared connectors with a loopback `--metrics` address; `tunnels[]` entries win for the same port. |
 | `backup_stores[]` | `{ "name", "status_file", "max_age_seconds" }` read from a separate backup checker (60–604800). |
 | `software.apt` | `true` lists upgradable APT packages. |
 | `software.tools[]` | `{ "name", "kind", "command"?, … }`. `kind` is `npm` (`package`, optional `channel`), `github` (`repository`), `node`, `go`, `apt` (`package`, no command) or `manual`. `command` names an entry of `collector.commands`; it runs only with `--version`, or `version` when `version_command` is `"version"`. |

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -408,5 +409,77 @@ func TestReadOnlyCommandErrorsAreBoundedAndPrivate(t *testing.T) {
 	output := &boundedOutput{}
 	if _, err := output.Write(make([]byte, 4*1024*1024+1)); err == nil {
 		t.Fatal("unbounded command output")
+	}
+}
+
+func TestTunnelHostnamesFromConnectorConfig(t *testing.T) {
+	body := `{"version":6,"config":{"ingress":[{"hostname":"App.example.com","service":"http://127.0.0.1:1","originRequest":{"access":{"audTag":["private-sentinel"]}}},
+		{"hostname":"app.example.com"},{"hostname":"*.example.org"},{"hostname":"bad host"},{"service":"http_status:404"}]}}`
+	if got := tunnelHostnames(body); !slices.Equal(got, []string{"app.example.com", "*.example.org"}) {
+		t.Fatalf("hostnames = %v", got)
+	}
+	if got := tunnelHostnames("not json"); got == nil || len(got) != 0 {
+		t.Fatalf("invalid config gave %v", got)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/config":
+			fmt.Fprint(w, body)
+		case "/ready":
+		default:
+			fmt.Fprint(w, "cloudflared_tunnel_ha_connections 4\n")
+		}
+	}))
+	defer server.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	n, _ := strconv.Atoi(port)
+	result := collectTunnels(context.Background(), []Tunnel{{Name: "Auto", MetricsPort: n, ExpectedConnections: 4}, {Name: "Fixed", Hostnames: []string{"label.example"}, MetricsPort: n, ExpectedConnections: 4}})
+	if !slices.Equal(result[0]["hostnames"].([]string), []string{"app.example.com", "*.example.org"}) || !slices.Equal(result[1]["hostnames"].([]string), []string{"label.example"}) {
+		t.Fatalf("result = %v", result)
+	}
+	if encoded, _ := json.Marshal(result); strings.Contains(string(encoded), "private-sentinel") || strings.Contains(string(encoded), "127.0.0.1:1") {
+		t.Fatal("tunnel leaked connector configuration")
+	}
+}
+
+func TestDiscoverTunnels(t *testing.T) {
+	root := t.TempDir()
+	write := func(pid int, args ...string) {
+		dir := filepath.Join(root, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(10, "/usr/local/bin/cloudflared", "--no-autoupdate", "tunnel", "--metrics", "127.0.0.1:20244", "run", "--token-file", "/private/token")
+	write(11, "cloudflared", "tunnel", "--metrics=localhost:20245", "--ha-connections", "2", "run")
+	write(12, "cloudflared", "tunnel", "--metrics", "0.0.0.0:20246", "run")
+	write(13, "cloudflared", "tunnel", "run")
+	write(14, "cloudflared", "access", "tcp", "--metrics", "127.0.0.1:20247")
+	write(15, "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "run")
+	write(16, "other", "tunnel", "--metrics", "127.0.0.1:20248")
+	processes := map[int]process{
+		10: {Executable: "cloudflared", Service: "cloudflared-ted.service"}, 11: {Executable: "cloudflared", Service: "cloudflared@app.service"},
+		12: {Executable: "cloudflared"}, 13: {Executable: "cloudflared"}, 14: {Executable: "cloudflared"},
+		15: {Executable: "cloudflared", Service: "cloudflared.service"}, 16: {Executable: "other"},
+	}
+	configured := []Tunnel{{Name: "Configured", Hostnames: []string{}, MetricsPort: 20241, ExpectedConnections: 4}}
+	got := discoverTunnels(root, processes, configured)
+	want := []Tunnel{configured[0],
+		{Name: "ted", Hostnames: []string{}, MetricsPort: 20244, ExpectedConnections: 4},
+		{Name: "app", Hostnames: []string{}, MetricsPort: 20245, ExpectedConnections: 2}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("discovered %+v", got)
+	}
+	if strings.Contains(fmt.Sprint(got), "private") {
+		t.Fatal("discovery leaked arguments")
+	}
+	if item, ok := tunnelFromArgs([]string{"cloudflared", "tunnel", "--metrics", "127.0.0.1:20249"}, "cloudflared.service"); !ok || item.Name != "cloudflared" {
+		t.Fatalf("plain unit gave %+v", item)
+	}
+	if item, _ := tunnelFromArgs([]string{"cloudflared", "tunnel", "--metrics", "127.0.0.1:20249"}, ""); item.Name != "cloudflared :20249" {
+		t.Fatalf("unnamed connector gave %+v", item)
 	}
 }

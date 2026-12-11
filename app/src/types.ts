@@ -295,6 +295,7 @@ export interface Monitoring {
   tasks: MonitoringTask[]
   databases: MonitoringDatabase[]
   tunnels: MonitoringTunnel[]
+  discover_tunnels: boolean
   backup_stores: MonitoringBackupStore[]
   software: { apt: boolean; tools: MonitoringTool[] }
 }

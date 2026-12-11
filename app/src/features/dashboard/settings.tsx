@@ -141,6 +141,75 @@ function FieldControl({
   )
 }
 
+function CPUCapacity({
+  id,
+  value,
+  error,
+  onChange,
+}: {
+  id: string
+  value: number | null | undefined
+  error?: string
+  onChange: (value: number | null) => void
+}) {
+  // A blank number while typing stays custom; only the selector returns to automatic.
+  const [custom, setCustom] = useState(typeof value === 'number')
+  const manual = custom || typeof value === 'number'
+  const described = [`${id}-hint`, error && `${id}-error`].filter(Boolean).join(' ')
+  return (
+    <div className="min-w-0">
+      <label
+        htmlFor={`${id}-mode`}
+        className="mb-1 block text-[11px] font-medium text-muted-foreground"
+      >
+        CPU capacity
+      </label>
+      <div className="flex gap-2">
+        <select
+          id={`${id}-mode`}
+          className={cn(control, manual && 'w-28 shrink-0')}
+          aria-describedby={manual ? undefined : described}
+          value={manual ? 'custom' : 'auto'}
+          onChange={(event) => {
+            const next = event.target.value === 'custom'
+            setCustom(next)
+            onChange(next ? 1 : null)
+          }}
+        >
+          <option value="auto">Automatic</option>
+          <option value="custom">Custom</option>
+        </select>
+        {manual && (
+          <Input
+            id={id}
+            aria-label="CPU capacity in logical CPUs"
+            aria-invalid={error ? true : undefined}
+            aria-describedby={described}
+            className={control}
+            type="number"
+            inputMode="decimal"
+            min={0}
+            step="any"
+            value={typeof value === 'number' ? value : ''}
+            onChange={(event) => {
+              const number = event.target.valueAsNumber
+              onChange(Number.isFinite(number) ? number : null)
+            }}
+          />
+        )}
+      </div>
+      <p id={`${id}-hint`} className="mt-1 text-[10px] text-muted-foreground">
+        {manual ? 'Logical CPUs equal to 100%' : "From the container's CPU limits"}
+      </p>
+      {error && (
+        <p id={`${id}-error`} className="mt-1 text-[10px] text-destructive">
+          {error}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function Toggle({
   label,
   description,
@@ -512,19 +581,11 @@ function SettingsForm({ state }: { state: ConfigState }) {
                   onChange={(value) => setDraft(setPath(draft, `intervals.${field.key}`, value))}
                 />
               ))}
-              <FieldControl
-                field={{
-                  key: 'cpu_capacity_cores',
-                  label: 'CPU capacity',
-                  type: 'number',
-                  step: 'any',
-                  placeholder: 'Automatic',
-                  hint: 'Logical CPUs equal to 100%',
-                }}
+              <CPUCapacity
                 id={`${generalId}-cpu`}
                 value={draft.cpu_capacity_cores}
                 error={errors['monitoring.cpu_capacity_cores']}
-                onChange={(value) => setDraft({ ...draft, cpu_capacity_cores: value as number })}
+                onChange={(cpu_capacity_cores) => setDraft({ ...draft, cpu_capacity_cores })}
               />
             </div>
           </div>
@@ -537,6 +598,14 @@ function SettingsForm({ state }: { state: ConfigState }) {
             errors={errors}
             onChange={setDraft}
           >
+            {section.id === 'tunnels' && (
+              <Toggle
+                label="Discover running connectors"
+                description="Adds cloudflared processes started with a loopback --metrics address. Entries below take precedence for the same port."
+                checked={draft.discover_tunnels}
+                onChange={(discover_tunnels) => setDraft({ ...draft, discover_tunnels })}
+              />
+            )}
             {section.id === 'ports.services' && (
               <FieldControl
                 field={{

@@ -160,6 +160,10 @@ func (s sampler) collect(ctx context.Context, cfg *config.Config) error {
 		point["directory_bytes"] = scanned
 	}
 
+	tunnels := monitoring.Tunnels
+	if monitoring.DiscoverTunnels {
+		tunnels = discoverTunnels("/proc", processes, tunnels)
+	}
 	var tailscale any
 	if monitoring.Tailscale {
 		tailscale = s.tailscale(ctx)
@@ -170,7 +174,7 @@ func (s sampler) collect(ctx context.Context, cfg *config.Config) error {
 		"services": services, "processes": topProcesses(earlier, processes, elapsed, float64(ticks)),
 		"container": container, "tailscale": tailscale, "directories": directories, "jobs": jobs,
 		"databases":     s.databases(ctx, monitoring.Databases, rows(previous["databases"]), now, monitoring.Intervals.RemoteSeconds),
-		"tunnels":       collectTunnels(ctx, monitoring.Tunnels),
+		"tunnels":       collectTunnels(ctx, tunnels),
 		"software":      s.software(ctx, monitoring.Software, monitoring.Intervals.SoftwareSeconds, previous["software"], now),
 		"backup_stores": collectBackupStores(monitoring.BackupStores, now),
 	}

@@ -67,17 +67,20 @@ type Collector struct {
 }
 
 type Monitoring struct {
-	Ports            Ports         `json:"ports"`
-	Intervals        Intervals     `json:"intervals"`
-	CPUCapacityCores *float64      `json:"cpu_capacity_cores,omitempty"`
-	Tailscale        bool          `json:"tailscale"`
-	Services         []Unit        `json:"services"`
-	Directories      []Directory   `json:"directories"`
-	Tasks            []Job         `json:"tasks"`
-	Databases        []Database    `json:"databases"`
-	Tunnels          []Tunnel      `json:"tunnels"`
-	BackupStores     []BackupStore `json:"backup_stores"`
-	Software         Software      `json:"software"`
+	Ports            Ports       `json:"ports"`
+	Intervals        Intervals   `json:"intervals"`
+	CPUCapacityCores *float64    `json:"cpu_capacity_cores,omitempty"`
+	Tailscale        bool        `json:"tailscale"`
+	Services         []Unit      `json:"services"`
+	Directories      []Directory `json:"directories"`
+	Tasks            []Job       `json:"tasks"`
+	Databases        []Database  `json:"databases"`
+	Tunnels          []Tunnel    `json:"tunnels"`
+	// DiscoverTunnels adds running cloudflared connectors with a loopback
+	// --metrics listener to the configured tunnels.
+	DiscoverTunnels bool          `json:"discover_tunnels"`
+	BackupStores    []BackupStore `json:"backup_stores"`
+	Software        Software      `json:"software"`
 }
 
 // Ports are TCP connection checks made by the HTTP service on request.

@@ -310,6 +310,7 @@ function validMonitoring(m: unknown): boolean {
         strings(row.hostnames) &&
         numbers(row, ['metrics_port', 'expected_connections']),
     ) &&
+    boolean(m.discover_tunnels) &&
     array(
       m.backup_stores,
       (row) => text(row, ['name', 'status_file']) && number(row.max_age_seconds),

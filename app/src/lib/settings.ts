@@ -209,7 +209,7 @@ export function listSections(commands: string[]): ListSection[] {
           label: 'Hostnames',
           type: 'list',
           placeholder: 'app.example.com',
-          hint: 'Display labels, separated by commas',
+          hint: 'Leave empty to read them from the connector',
         },
         { key: 'metrics_port', label: 'Metrics port', type: 'number', placeholder: '20241' },
         { key: 'expected_connections', label: 'Expected connections', type: 'number' },

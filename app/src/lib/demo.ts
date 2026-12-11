@@ -326,6 +326,7 @@ function demoMonitoring(): Monitoring {
         expected_connections: 4,
       },
     ],
+    discover_tunnels: false,
     backup_stores: [
       {
         name: 'Configuration backups',

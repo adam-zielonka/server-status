@@ -307,9 +307,19 @@ The collector reads `/metrics` and `/ready` on IPv4 loopback, with a two-second
 timeout, bounded response size, no redirects, proxies or Cloudflare API login.
 Only connection count, active edge location codes and cumulative request/error
 counters are exported. Tunnel tokens, origin URLs, connection IDs and other
-Prometheus labels are excluded. Hostnames are display labels from the private
-configuration, not automatically discovered routes. Changing routing requires
-updating these labels separately.
+Prometheus labels are excluded. When an entry has no `hostnames`, the collector
+reads the connector's `/config` on the same loopback port and keeps only the
+public hostnames of its ingress rules (at most 32); origins, Access tags and
+other settings are discarded. Configured hostnames are display labels and are
+used as given.
+
+With `discover_tunnels: true` the collector also lists running `cloudflared
+tunnel` processes started with `--metrics 127.0.0.1:<port>` (or `localhost`),
+using `--ha-connections` as the expected count (default 4) and the systemd unit,
+without a `cloudflared-` prefix, as the name. Only those two arguments are read
+from the command line; tokens and other arguments are ignored. Connectors on
+other addresses or with automatic metrics ports are not discovered, and a
+configured entry on the same port takes precedence.
 
 Network shows connector readiness and observed/expected connection counts;
 Overview alerts on degraded, failed or unknown connectors. Fewer connections

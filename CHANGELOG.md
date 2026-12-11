@@ -1,5 +1,20 @@
 # Changelog
 
+## 6.1.0 — 2026-12-11
+
+- **Automatic CPU capacity.** Settings show CPU capacity as Automatic or
+  Custom; Automatic uses the container's CPU limits, and clearing a custom
+  value no longer looks like an empty, unexplained field.
+- **Tunnel discovery.** With `monitoring.discover_tunnels`, the collector adds
+  running cloudflared connectors that use a loopback `--metrics` address,
+  named after their systemd unit. Tunnels without configured `hostnames` read
+  their public hostnames from the connector's own `/config`, so remotely
+  managed routes no longer need to be copied into the settings.
+
+The configuration gains the optional `monitoring.discover_tunnels` field. A
+6.0 executable rejects a file that contains it, so remove the field before
+rolling back to 6.0; saving settings in the 6.1 panel writes it.
+
 ## 6.0.0 — 2026-12-10
 
 Breaking: one configuration file in a new format, and snapshot schema 2. Follow

@@ -108,6 +108,14 @@ describe('settings page', () => {
     await user.type(added.getByLabelText('Name'), 'Data')
     await user.type(screen.getByLabelText('Hosts'), ', 192.0.2.7')
     await user.click(screen.getByLabelText('Tailscale'))
+    await user.click(screen.getByLabelText('Discover running connectors'))
+    expect(screen.getByText("From the container's CPU limits")).toBeInTheDocument()
+    await user.selectOptions(screen.getByLabelText('CPU capacity'), 'custom')
+    const cpu = screen.getByLabelText('CPU capacity in logical CPUs')
+    expect(cpu).toHaveValue(1)
+    await user.clear(cpu)
+    expect(screen.getByLabelText('CPU capacity')).toHaveValue('custom')
+    await user.type(cpu, '1.5')
     await user.click(screen.getByRole('button', { name: 'Remove port Application' }))
     expect(unsaved()).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Save settings' }))
@@ -121,6 +129,8 @@ describe('settings page', () => {
       services: [{ name: 'SSH', port: 22 }],
     })
     expect(sent.tailscale).toBe(false)
+    expect(sent.discover_tunnels).toBe(true)
+    expect(sent.cpu_capacity_cores).toBe(1.5)
     expect(unsaved()).not.toBeInTheDocument()
     expect(screen.getByText('Using settings saved in this panel')).toBeInTheDocument()
 
