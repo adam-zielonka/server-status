@@ -1,5 +1,18 @@
 # Changelog
 
+## 6.1.1 — 2026-12-12
+
+- **Chart axis colors.** Resource-history axis labels keep the theme's muted
+  text color with Recharts 3.11, which renders the tick color inline; without
+  this, dark-theme labels fell to 3.2:1 contrast.
+- **Dependency updates.** Go: go-sql-driver/mysql 1.11.0, golang-jwt 5.4.0,
+  gopsutil 4.26.11, golang.org/x/mod 0.44.0 and x/sys 0.51.0. Frontend:
+  Recharts 3.11, TanStack Query 5.108, lucide-react 1.88, Radix UI 1.8.4,
+  Vite 8.4 and current test and lint tooling.
+
+Configuration, data and units are unchanged from 6.1.0; this is a binary-only
+update.
+
 ## 6.1.0 — 2026-12-11
 
 - **Automatic CPU capacity.** Settings show CPU capacity as Automatic or
