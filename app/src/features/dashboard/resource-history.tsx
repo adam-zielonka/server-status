@@ -23,6 +23,9 @@ const config = {
 type Series = keyof typeof config
 const series = Object.keys(config) as Series[]
 const patterns = { cpu_percent: undefined, memory_percent: '8 4', disk_percent: '2 4' }
+// Recharts 3.11 writes the tick fill as an inline style, so a stylesheet rule cannot
+// replace its #666 default; pass the theme token through the tick props instead.
+const axisTick = { fill: 'var(--muted-foreground)' }
 
 function Marker({ name, x, y, color }: { name: Series; x: number; y: number; color: string }) {
   const props = { fill: 'var(--card)', stroke: color, strokeWidth: 2 }
@@ -155,6 +158,7 @@ export default function ResourceHistory({
             >
               <CartesianGrid vertical={false} strokeDasharray="3 4" />
               <XAxis
+                tick={axisTick}
                 dataKey="timestamp"
                 type="number"
                 domain={[start, now]}
@@ -171,6 +175,7 @@ export default function ResourceHistory({
                 }
               />
               <YAxis
+                tick={axisTick}
                 tickLine={false}
                 axisLine={false}
                 domain={[0, 100]}
