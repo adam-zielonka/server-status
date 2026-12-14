@@ -23,6 +23,10 @@ updates:
       compatible-updates:
         patterns: ["*"]
         update-types: [minor, patch]
+    ignore:
+      # @types/node follows the Node runtime major (.node-version / CI), not the newest Node.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: gomod
     directory: /api
     schedule:
