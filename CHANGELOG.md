@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.1.2 — 2026-12-19
+
+- **Dependency updates.** Frontend: lucide-react 1.94, Radix UI 1.9,
+  TanStack Query 5.108.8, tw-animate-css 1.5, Vite 8.4.4 and current test and
+  lint tooling (Playwright 1.66, typescript-eslint 8.76). Go dependencies are
+  unchanged.
+
+Configuration, data and units are unchanged from 6.1.1; this is a binary-only
+update.
+
 ## 6.1.1 — 2026-12-12
 
 - **Chart axis colors.** Resource-history axis labels keep the theme's muted
