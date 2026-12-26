@@ -1,5 +1,14 @@
 # Changelog
 
+## 6.1.3 — 2026-12-26
+
+- **Dependency updates.** Frontend: lucide-react 1.96, TanStack Query 5.108.9,
+  Vite 8.4.6 and current test and lint tooling (Playwright 1.66.1,
+  typescript-eslint 8.77). Go dependencies are unchanged.
+
+Configuration, data and units are unchanged from 6.1.2; this is a binary-only
+update.
+
 ## 6.1.2 — 2026-12-19
 
 - **Dependency updates.** Frontend: lucide-react 1.94, Radix UI 1.9,
