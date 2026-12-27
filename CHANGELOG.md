@@ -1,5 +1,17 @@
 # Changelog
 
+## 7.0.1 — 2026-12-27
+
+- **Tunnel discovery under the collector unit.** `discover_tunnels` found no
+  connector when cloudflared ran under its own account: the supplied collector
+  unit cannot read the executable of another account's process, and discovery
+  required it. Such a connector is now recognized by its process name and the
+  program it was started as. Discovery already worked when the collector was
+  run by hand as root, which hid the problem.
+
+Configuration, data and units are unchanged from 7.0.0; this is a binary-only
+update.
+
 ## 7.0.0 — 2026-12-27
 
 The dashboard was rebuilt around **modules**: every part of it can be turned

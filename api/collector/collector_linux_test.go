@@ -460,16 +460,26 @@ func TestDiscoverTunnels(t *testing.T) {
 	write(14, "cloudflared", "access", "tcp", "--metrics", "127.0.0.1:20247")
 	write(15, "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "run")
 	write(16, "other", "tunnel", "--metrics", "127.0.0.1:20248")
+	// The executable of another account's process is unreadable from the
+	// collector's unit: the process name and argv[0] identify the connector.
+	write(17, "/usr/local/bin/cloudflared", "tunnel", "--metrics", "127.0.0.1:20250", "run", "--token-file", "/private/token")
+	write(18, "/usr/bin/other", "tunnel", "--metrics", "127.0.0.1:20251")
+	write(19, "/usr/local/bin/cloudflared", "tunnel", "--metrics", "127.0.0.1:20252")
+	write(20, "/usr/local/bin/cloudflared", "tunnel", "--metrics", "127.0.0.1:20253")
 	processes := map[int]process{
 		10: {Executable: "cloudflared", Service: "cloudflared-ted.service"}, 11: {Executable: "cloudflared", Service: "cloudflared@app.service"},
 		12: {Executable: "cloudflared"}, 13: {Executable: "cloudflared"}, 14: {Executable: "cloudflared"},
 		15: {Executable: "cloudflared", Service: "cloudflared.service"}, 16: {Executable: "other"},
+		17: {Name: "cloudflared", Service: "cloudflared-sandboxed.service"},
+		18: {Name: "cloudflared"}, 19: {Name: "other"}, 20: {Name: "cloudflared", Executable: "other"},
+		21: {Name: "cloudflared"},
 	}
 	configured := []Tunnel{{Name: "Configured", Hostnames: []string{}, MetricsPort: 20241, ExpectedConnections: 4}}
 	got := discoverTunnels(root, processes, configured)
 	want := []Tunnel{configured[0],
 		{Name: "ted", Hostnames: []string{}, MetricsPort: 20244, ExpectedConnections: 4},
-		{Name: "app", Hostnames: []string{}, MetricsPort: 20245, ExpectedConnections: 2}}
+		{Name: "app", Hostnames: []string{}, MetricsPort: 20245, ExpectedConnections: 2},
+		{Name: "sandboxed", Hostnames: []string{}, MetricsPort: 20250, ExpectedConnections: 4}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("discovered %+v", got)
 	}

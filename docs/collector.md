@@ -328,7 +328,9 @@ using `--ha-connections` as the expected count (default 4) and the systemd unit,
 without a `cloudflared-` prefix, as the name. Only those two arguments are read
 from the command line; tokens and other arguments are ignored. Connectors on
 other addresses or with automatic metrics ports are not discovered, and a
-configured entry on the same port takes precedence.
+configured entry on the same port takes precedence. A connector running under
+another account is recognized by its process name and the program it was
+started as, because the collector's unit cannot read that process's executable.
 
 Network shows connector readiness and observed/expected connection counts;
 Overview alerts on degraded, failed or unknown connectors. Fewer connections

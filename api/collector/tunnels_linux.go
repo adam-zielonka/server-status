@@ -149,8 +149,15 @@ func tunnelHostnames(body string) []string {
 	return hosts
 }
 
+const connector = "cloudflared"
+
 // discoverTunnels finds running cloudflared connectors with an explicit
 // loopback metrics listener. Configured tunnels keep precedence by port.
+//
+// A connector usually runs under its own account, and a collector confined by
+// its unit cannot read the executable of another account's process. Such a
+// process is recognized by its name together with the program it was started
+// as, which stay readable.
 func discoverTunnels(root string, processes map[int]process, configured []Tunnel) []Tunnel {
 	result := slices.Clone(configured)
 	taken := map[int]bool{}
@@ -159,7 +166,7 @@ func discoverTunnels(root string, processes map[int]process, configured []Tunnel
 	}
 	pids := make([]int, 0)
 	for pid, p := range processes {
-		if p.Executable == "cloudflared" {
+		if p.Executable == connector || p.Executable == "" && p.Name == connector {
 			pids = append(pids, pid)
 		}
 	}
@@ -169,7 +176,11 @@ func discoverTunnels(root string, processes map[int]process, configured []Tunnel
 		if err != nil {
 			continue
 		}
-		item, ok := tunnelFromArgs(strings.Split(strings.TrimRight(string(body), "\x00"), "\x00"), processes[pid].Service)
+		args := strings.Split(strings.TrimRight(string(body), "\x00"), "\x00")
+		if processes[pid].Executable == "" && filepath.Base(args[0]) != connector {
+			continue
+		}
+		item, ok := tunnelFromArgs(args, processes[pid].Service)
 		if ok && !taken[item.MetricsPort] && len(result) < 64 {
 			taken[item.MetricsPort] = true
 			result = append(result, item)
