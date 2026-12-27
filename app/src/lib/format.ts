@@ -1,4 +1,5 @@
 import type { FileSystem } from '@/types'
+import { getPreferences, hour12 } from './preferences'
 
 // Older API builds do not expose space available to unprivileged processes.
 export function availableDiskSpace(fs?: FileSystem): number | undefined {
@@ -42,14 +43,35 @@ export function formatPercent(value: unknown): string {
   return isNumber(value) ? `${value.toFixed(1)}%` : 'Unavailable'
 }
 
-export function formatDate(value?: string | null): string {
-  if (!value || !Number.isFinite(Date.parse(value))) return 'Not available'
-  return new Date(value).toLocaleString('en', {
+// Times follow this device's time-format preference.
+const clock = (): { hour12?: boolean } => {
+  const format = hour12(getPreferences().timeFormat)
+  return format === undefined ? {} : { hour12: format }
+}
+
+export function formatDate(value?: string | number | null): string {
+  if (value == null || value === '') return 'Not available'
+  const at = typeof value === 'number' ? value : Date.parse(value)
+  if (!Number.isFinite(at)) return 'Not available'
+  return new Date(at).toLocaleString('en', {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    ...clock(),
   })
+}
+
+export function formatTime(value: number): string {
+  return new Date(value).toLocaleTimeString('en', {
+    hour: '2-digit',
+    minute: '2-digit',
+    ...clock(),
+  })
+}
+
+export function formatDateTime(value: number): string {
+  return new Date(value).toLocaleString('en', clock())
 }
 
 export function safeWorkflowUrl(value?: string | null): string | undefined {

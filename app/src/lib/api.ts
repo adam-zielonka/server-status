@@ -1,4 +1,4 @@
-import type { ConfigState, Endpoint, EndpointMap, Monitoring, Session } from '@/types'
+import type { Endpoint, EndpointMap, Session, SettingsPatch, SettingsState } from '@/types'
 import { validEndpoint } from './validation'
 
 export const isDemo = import.meta.env.VITE_FAKE_API === 'true'
@@ -18,7 +18,7 @@ export class ApiError extends Error {
 
 interface RequestOptions {
   signal?: AbortSignal
-  method?: 'GET' | 'PUT' | 'DELETE'
+  method?: 'GET' | 'PATCH' | 'DELETE'
   body?: unknown
   etag?: string
 }
@@ -90,25 +90,29 @@ export function clearResponseCache(): void {
 }
 
 // Go encodes empty lists as null and may omit empty strings.
-function normalizeConfig(data: unknown): unknown {
+function normalizeMonitoring(monitoring: unknown): void {
+  if (!monitoring || typeof monitoring !== 'object') return
+  const m = monitoring as Record<string, unknown>
+  for (const key of ['services', 'directories', 'tasks', 'databases', 'tunnels', 'backup_stores'])
+    m[key] ??= []
+  m.cpu_capacity_cores ??= null
+  const ports = m.ports as Record<string, unknown> | undefined
+  if (ports && typeof ports === 'object') {
+    ports.hosts ??= []
+    ports.services ??= []
+  }
+  const software = m.software as Record<string, unknown> | undefined
+  if (software && typeof software === 'object') software.tools ??= []
+  if (Array.isArray(m.tunnels))
+    for (const tunnel of m.tunnels as unknown[])
+      if (tunnel && typeof tunnel === 'object') (tunnel as Record<string, unknown>).hostnames ??= []
+}
+
+function normalizeSettings(data: unknown): unknown {
   if (!data || typeof data !== 'object') return data
   const state = data as Record<string, Record<string, unknown> | undefined>
-  const monitoring = state.monitoring
-  if (monitoring && typeof monitoring === 'object') {
-    for (const key of ['services', 'directories', 'tasks', 'databases', 'tunnels', 'backup_stores'])
-      monitoring[key] ??= []
-    const ports = monitoring.ports as Record<string, unknown> | undefined
-    if (ports && typeof ports === 'object') {
-      ports.hosts ??= []
-      ports.services ??= []
-    }
-    const software = monitoring.software as Record<string, unknown> | undefined
-    if (software && typeof software === 'object') software.tools ??= []
-    if (Array.isArray(monitoring.tunnels))
-      for (const tunnel of monitoring.tunnels as unknown[])
-        if (tunnel && typeof tunnel === 'object')
-          (tunnel as Record<string, unknown>).hostnames ??= []
-  }
+  normalizeMonitoring(state.values)
+  normalizeMonitoring(state.defaults)
   if (state.server && typeof state.server === 'object') state.server.users ??= []
   if (state.collector && typeof state.collector === 'object') {
     state.collector.data_dir ??= ''
@@ -116,16 +120,17 @@ function normalizeConfig(data: unknown): unknown {
     state.collector.commands ??= {}
   }
   const top = data as Record<string, unknown>
+  top.overrides ??= []
   top.updated_at ??= null
   top.error ??= null
   return data
 }
 
-function validConfigState(data: unknown): ConfigState {
-  const state = normalizeConfig(data)
-  if (!validEndpoint('config', state))
+function validSettingsState(data: unknown): SettingsState {
+  const state = normalizeSettings(data)
+  if (!validEndpoint('settings', state))
     throw new ApiError('The server returned invalid settings. Try again.')
-  return state as ConfigState
+  return state as SettingsState
 }
 
 export async function fetchEndpoint<K extends Endpoint>(
@@ -140,7 +145,7 @@ export async function fetchEndpoint<K extends Endpoint>(
   if (result.notModified && known) return known.data as EndpointMap[K]
   let data = result.data
   if (['services', 'net', 'file-system', 'history'].includes(endpoint) && data === null) data = []
-  if (endpoint === 'config') return validConfigState(data) as EndpointMap[K]
+  if (endpoint === 'settings') return validSettingsState(data) as EndpointMap[K]
   if (!validEndpoint(endpoint, data))
     throw new ApiError(
       endpoint === 'telemetry' || endpoint === 'history'
@@ -154,22 +159,19 @@ export async function fetchEndpoint<K extends Endpoint>(
   return data as EndpointMap[K]
 }
 
-// Replaces the monitoring settings kept by the panel. The server validates
-// them; rejected settings arrive as ApiError.details, one message per problem.
-export async function saveConfig(monitoring: Monitoring, token: string): Promise<ConfigState> {
-  if (isDemo) return (await import('./demo')).demoSaveConfig(monitoring)
-  const result = await request('config', `Bearer ${token}`, {
-    method: 'PUT',
-    body: { monitoring },
-  })
-  return validConfigState(result.data)
+// Changes single settings. The server validates the result as a whole;
+// rejected settings arrive as ApiError.details, one message per problem.
+export async function patchSettings(patch: SettingsPatch, token: string): Promise<SettingsState> {
+  if (isDemo) return (await import('./demo')).demoPatchSettings(patch)
+  const result = await request('settings', `Bearer ${token}`, { method: 'PATCH', body: patch })
+  return validSettingsState(result.data)
 }
 
-// Discards the panel's settings so the configuration file applies again.
-export async function resetConfig(token: string): Promise<ConfigState> {
-  if (isDemo) return (await import('./demo')).demoResetConfig()
-  const result = await request('config', `Bearer ${token}`, { method: 'DELETE' })
-  return validConfigState(result.data)
+// Returns every setting to the configuration file's value.
+export async function resetSettings(token: string): Promise<SettingsState> {
+  if (isDemo) return (await import('./demo')).demoResetSettings()
+  const result = await request('settings', `Bearer ${token}`, { method: 'DELETE' })
+  return validSettingsState(result.data)
 }
 
 export async function authenticate(user: string, password: string): Promise<Session> {

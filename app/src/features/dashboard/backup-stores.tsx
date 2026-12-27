@@ -26,7 +26,7 @@ export function BackupStores({
   return (
     <TelemetryCard
       title="Backup storage"
-      description="Remote capacity and reported backup copies. Capacity warnings start at 80%; critical at 95%. Backup schedules and failures are shown in Tasks."
+      description="Remote capacity and reported backup copies. Capacity warnings start at 80%; critical at 95%. Backup schedules and failures belong to Tasks & backups."
     >
       <Table>
         <TableHeader>

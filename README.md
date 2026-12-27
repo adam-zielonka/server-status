@@ -34,15 +34,33 @@ The optional Linux collector is included as `collect` and runs separately throug
 systemd using the same executable; see the [collector guide](docs/collector.md)
 for optional system-tool integrations.
 
-What is monitored (ports, services, directories, tasks, databases, tunnels,
-software) can be edited on the dashboard's **Settings** page. Sign-in, the
+## Show only what you use
+
+The dashboard is made of fourteen **modules**: resources, services, port
+checks, processes, filesystems, directories, databases, backup storage, network
+interfaces, Tailscale, Cloudflare Tunnels, system, tasks and software updates.
+Each can be turned off in **Settings → Modules**:
+
+- **Off for everyone** stops the work itself: the collector no longer measures
+  it, the API no longer serves it, and its pages, cards and issues disappear
+  from every dashboard.
+- **Hidden on this device** only hides it in one browser.
+
+The Overview is a set of sections that each browser arranges for itself, and
+alert thresholds decide what counts as an issue. Settings apply as soon as they
+are changed; every setting shows when it differs from its default and can be
+reset on its own. What is monitored (ports, services, directories, tasks,
+databases, tunnels, software) is edited in the same place. Sign-in, the
 listener and the programs the collector may run are managed only in the
 root-owned file; see [who may change what](docs/configuration.md#who-may-change-what).
+
+![Settings with the list of modules, shown with synthetic demo data](app/img/settings.png)
 
 ## Documentation
 
 - [Installation](docs/installation.md), [configuration reference](docs/configuration.md),
-  [6.0 migration](docs/migration-6.0.md) and [API contract](docs/api-contract.md)
+  [7.0 migration](docs/migration-7.0.md) ([6.0](docs/migration-6.0.md)) and
+  [API contract](docs/api-contract.md)
 - [REST API (Go)](api/README.md)
 - [Web Application (React + TypeScript + Vite)](app/README.md), with shadcn/ui components.
 - [Optional operations monitoring](docs/collector.md): service health, top

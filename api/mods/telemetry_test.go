@@ -13,7 +13,7 @@ import (
 	"status/config"
 )
 
-const validSnapshot = `{"schema_version":2,"enabled":true,"collected_at":"2026-01-01T00:00:00Z","services":[]}`
+const validSnapshot = `{"schema_version":3,"enabled":true,"collected_at":"2026-01-01T00:00:00Z","services":[]}`
 
 func request(handler http.HandlerFunc, headers ...string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -42,8 +42,9 @@ func TestTelemetrySnapshotValidation(t *testing.T) {
 	}
 	for _, body := range []string{`null`, `[]`, `{`,
 		`{"schema_version":1,"enabled":true,"collected_at":"now"}`,
-		`{"schema_version":2,"enabled":false,"collected_at":"now"}`,
-		`{"schema_version":2,"enabled":true}`,
+		`{"schema_version":2,"enabled":true,"collected_at":"now"}`,
+		`{"schema_version":3,"enabled":false,"collected_at":"now"}`,
+		`{"schema_version":3,"enabled":true}`,
 		strings.Repeat(" ", maxSnapshotBytes+1),
 	} {
 		write(body)

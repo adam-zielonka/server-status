@@ -7,7 +7,17 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"status/config"
 )
+
+func allModules(on bool) config.Modules {
+	modules := config.Modules{}
+	for _, id := range config.ModuleIDs {
+		modules[id] = on
+	}
+	return modules
+}
 
 // Export only synthetic inputs assembled through real collector producers.
 // CI passes these to the frontend validator without collecting from its host.
@@ -65,10 +75,11 @@ func TestFrontendContractFixtures(t *testing.T) {
 			earlier, elapsed := baseline(processes), 60.0
 			var configError any
 			if unavailable {
-				earlier, elapsed, configError = nil, 0, "Saved panel settings are no longer valid for this server"
+				earlier, elapsed, configError = nil, 0, "Saved settings are no longer valid for this server"
 			}
 			export(name, row{
-				"schema_version": 2, "enabled": true, "collected_at": iso(now), "sample_interval_seconds": 60, "config_error": configError,
+				"schema_version": 3, "enabled": true, "collected_at": iso(now), "sample_interval_seconds": 60, "config_error": configError,
+				"modules":       allModules(true),
 				"resources":     row{"at": iso(now), "cpu_percent": nil, "memory_percent": nil, "disk_percent": 10.0, "cpu_capacity_cores": 2},
 				"services":      s.services(ctx, []Unit{{Name: "Example", Unit: "example.service"}}, nil),
 				"processes":     topProcesses(earlier, processes, elapsed, 100),
@@ -83,6 +94,14 @@ func TestFrontendContractFixtures(t *testing.T) {
 			})
 		})
 	}
+	// Every optional module off: only the envelope and the allocation remain.
+	export("telemetry-modules-off", row{
+		"schema_version": 3, "enabled": true, "collected_at": iso(now), "sample_interval_seconds": 60, "config_error": nil,
+		"modules":   allModules(false),
+		"container": row{"virtualization": "example", "cpu_count": 2, "cpuset": "0-1", "cpu_quota_cores": nil, "effective_cpu_cores": 2, "memory_limit_bytes": nil, "visible_memory_bytes": 10000, "memory_current_bytes": nil, "memory_working_set_bytes": nil, "container_uptime_seconds": 100, "host_uptime_seconds": 100, "limit_scope": "synthetic"},
+		"resources": nil, "services": nil, "processes": nil, "tailscale": nil, "directories": nil, "jobs": nil,
+		"databases": nil, "tunnels": nil, "software": nil, "backup_stores": nil,
+	})
 	// History as the API serves it: the lines the collector wrote, as an array.
 	path := filepath.Join(t.TempDir(), "history.ndjson")
 	scanned := row{"at": iso(now.Add(-time.Minute)), "cpu_percent": 12.5, "cpu_capacity_cores": 2, "memory_percent": 30.0, "disk_percent": 10.0, "memory_bytes": 3000, "disk_used_bytes": 1000, "directory_bytes": row{"Example": 2048}}
@@ -92,8 +111,12 @@ func TestFrontendContractFixtures(t *testing.T) {
 	if err := appendHistory(path, row{"at": iso(now), "cpu_percent": nil, "cpu_capacity_cores": 2, "memory_percent": nil, "disk_percent": 10.0, "memory_bytes": nil, "disk_used_bytes": 1000}); err != nil {
 		t.Fatal(err)
 	}
+	// With resources off a line carries directory sizes only.
+	if err := appendHistory(path, row{"at": iso(now.Add(time.Minute)), "cpu_percent": nil, "cpu_capacity_cores": 2, "memory_percent": nil, "disk_percent": nil, "directory_bytes": row{"Example": 4096}}); err != nil {
+		t.Fatal(err)
+	}
 	history, err := readHistory(path)
-	if err != nil || len(history) != 2 {
+	if err != nil || len(history) != 3 {
 		t.Fatalf("history fixture: %v %v", history, err)
 	}
 	export("history", history)

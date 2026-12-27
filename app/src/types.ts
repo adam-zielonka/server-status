@@ -204,25 +204,48 @@ export interface SoftwareInfo {
     }[]
   } | null
 }
+// A module is one part of the dashboard that can be turned off. Off for the
+// server means the collector skips it and the API does not serve it.
+export const moduleIds = [
+  'resources',
+  'services',
+  'ports',
+  'processes',
+  'filesystems',
+  'directories',
+  'databases',
+  'backup_stores',
+  'network',
+  'tailscale',
+  'tunnels',
+  'system',
+  'tasks',
+  'software',
+] as const
+export type ModuleId = (typeof moduleIds)[number]
+export type Modules = Record<ModuleId, boolean>
+
 // The /api/telemetry payload. `resources` is the current sample; the 24-hour
-// series is served separately by /api/history.
+// series is served separately by /api/history. A section is null while its
+// module is turned off; `modules` says which ones this sample covers.
 export interface TelemetryData {
   enabled: true
-  schema_version: 2
+  schema_version: 3
   collected_at: string
   sample_interval_seconds: number
   config_error?: string | null
-  resources: HistoryPoint
-  services: ServiceHealth[]
-  processes: Processes
+  modules: Modules
   container: ContainerInfo
-  tailscale?: TailscaleInfo | null
-  databases?: DatabaseInfo[] | null
-  backup_stores?: BackupStoreInfo[] | null
-  software?: SoftwareInfo | null
-  tunnels?: TunnelInfo[] | null
-  directories: DirectoryInfo[]
-  jobs: Job[]
+  resources: HistoryPoint | null
+  services: ServiceHealth[] | null
+  processes: Processes | null
+  tailscale: TailscaleInfo | null
+  databases: DatabaseInfo[] | null
+  backup_stores: BackupStoreInfo[] | null
+  software: SoftwareInfo | null
+  tunnels: TunnelInfo[] | null
+  directories: DirectoryInfo[] | null
+  jobs: Job[] | null
 }
 // The dashboard's view of monitoring: telemetry joined with recorded history.
 // Without a loaded history it holds the current sample only.
@@ -285,11 +308,20 @@ export interface MonitoringTool {
   channel?: string
   version_command?: '' | 'version'
 }
+// When a reading is reported as an issue.
+export interface Alerts {
+  cpu_percent: number
+  memory_percent: number
+  disk_percent: number
+  software_updates: boolean
+  tailscale_key_days: number
+}
 export interface Monitoring {
+  modules: Modules
+  alerts: Alerts
   ports: { hosts: string[]; services: MonitoringPort[] }
   intervals: { directories_seconds: number; remote_seconds: number; software_seconds: number }
-  cpu_capacity_cores?: number | null
-  tailscale: boolean
+  cpu_capacity_cores: number | null
   services: MonitoringService[]
   directories: MonitoringDirectory[]
   tasks: MonitoringTask[]
@@ -299,14 +331,18 @@ export interface Monitoring {
   backup_stores: MonitoringBackupStore[]
   software: { apt: boolean; tools: MonitoringTool[] }
 }
+// Server settings. `values` are in force; `defaults` are the configuration
+// file's values, which a setting returns to when reset; `overrides` names the
+// settings (paths below monitoring) that currently differ from them.
 // `server` and `collector` are managed in the root-owned configuration file
 // and are read-only here; they never contain secrets.
-export interface ConfigState {
+export interface SettingsState {
   editable: boolean
-  source: 'file' | 'panel'
+  values: Monitoring
+  defaults: Monitoring
+  overrides: string[]
   updated_at: string | null
   error: string | null
-  monitoring: Monitoring
   server: { listen: string; session_ttl_seconds: number; users: string[] }
   collector: {
     enabled: boolean
@@ -315,6 +351,12 @@ export interface ConfigState {
     commands: Record<string, string>
     github_config_dir: string
   }
+}
+// One request changes single settings: values by path, and paths to return to
+// their default.
+export interface SettingsPatch {
+  set?: Record<string, unknown>
+  reset?: string[]
 }
 export interface EndpointMap {
   ok: string
@@ -326,7 +368,7 @@ export interface EndpointMap {
   services: PortService[]
   telemetry: Telemetry
   history: HistoryPoint[]
-  config: ConfigState
+  settings: SettingsState
 }
 export type Endpoint = keyof EndpointMap
 export type Page =

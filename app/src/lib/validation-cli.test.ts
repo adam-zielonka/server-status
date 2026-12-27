@@ -41,7 +41,7 @@ it('validates a file without exposing private values or parser errors', () => {
     // The same command checks the other collector-backed contracts by name.
     for (const [endpoint, content] of [
       ['history', demoTelemetry().history],
-      ['config', demoEndpoint('config')],
+      ['settings', demoEndpoint('settings')],
     ] as const) {
       writeFileSync(path, JSON.stringify(content))
       expect(run([path, endpoint])).toMatchObject({ status: 0, stdout: 'PASS\n', stderr: '' })

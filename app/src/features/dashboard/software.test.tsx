@@ -35,9 +35,12 @@ it('accepts older snapshots and never marks wholly unknown checks healthy', () =
   snapshot.software!.tools = snapshot.software!.tools.filter((t) => t.status === 'unknown')
   const view = render(<SoftwarePage snapshot={snapshot} now={Date.now()} />)
   expect(screen.getByText('Version checks incomplete')).toBeInTheDocument()
-  delete snapshot.software
+  // Turned on a moment ago: the collector has not reported it yet.
+  snapshot.software = null
   view.rerender(<SoftwarePage snapshot={snapshot} now={Date.now()} />)
-  expect(screen.getByText('Software monitoring is not configured')).toBeInTheDocument()
+  expect(screen.getByText('Waiting for the next collector run')).toBeInTheDocument()
+  view.rerender(<SoftwarePage now={Date.now()} />)
+  expect(screen.getByText('Software updates need the collector')).toBeInTheDocument()
 })
 
 it('links package sources independently of display names and check failures', () => {

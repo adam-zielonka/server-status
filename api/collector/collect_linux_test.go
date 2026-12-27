@@ -17,14 +17,13 @@ import (
 func collectorConfig(t *testing.T) *config.Config {
 	t.Helper()
 	capacity := 1.0
+	monitoring := config.DefaultMonitoring()
+	monitoring.CPUCapacityCores = &capacity
+	monitoring.Services = []Unit{{Name: "File", Unit: "file.service"}}
 	return &config.Config{
-		Version:   config.Version,
-		Collector: config.Collector{DataDir: t.TempDir(), SampleIntervalSeconds: 60},
-		Monitoring: config.Monitoring{
-			CPUCapacityCores: &capacity,
-			Intervals:        config.Intervals{DirectoriesSeconds: 900, RemoteSeconds: 300, SoftwareSeconds: 21600},
-			Services:         []Unit{{Name: "File", Unit: "file.service"}},
-		},
+		Version:    config.Version,
+		Collector:  config.Collector{DataDir: t.TempDir(), SampleIntervalSeconds: 60},
+		Monitoring: monitoring,
 	}
 }
 
@@ -49,8 +48,11 @@ func TestCollectionAveragesBetweenRunsAndAppendsHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := readObject(files.SnapshotFile())
-	if first["schema_version"] != float64(2) || first["enabled"] != true || first["sample_interval_seconds"] != float64(60) || first["config_error"] != nil {
+	if first["schema_version"] != float64(3) || first["enabled"] != true || first["sample_interval_seconds"] != float64(60) || first["config_error"] != nil {
 		t.Fatalf("unexpected envelope: %v", first)
+	}
+	if modules, _ := first["modules"].(map[string]any); len(modules) != len(config.ModuleIDs) || modules["services"] != true || modules["tailscale"] != false || first["tailscale"] != nil {
+		t.Fatalf("the snapshot must say which modules it covers: %v", first["modules"])
 	}
 	for _, retired := range []string{"history", "cpu_capacity", "sample_at"} {
 		if _, exists := first[retired]; exists {
@@ -195,7 +197,7 @@ func TestUpgradeImportsHistoryFromLegacySnapshot(t *testing.T) {
 	}
 }
 
-func TestPanelSettingsApplyOnNextRunAndInvalidOnesAreReported(t *testing.T) {
+func TestSavedSettingsApplyOnNextRunAndInvalidOnesAreReported(t *testing.T) {
 	cfg := collectorConfig(t)
 	s := sampler{query: queryFailure}
 	units := func() []string {
@@ -216,27 +218,112 @@ func TestPanelSettingsApplyOnNextRunAndInvalidOnesAreReported(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(panel), 0700); err != nil {
 		t.Fatal(err)
 	}
-	write := func(monitoring string) {
+	write := func(path, body string) {
 		t.Helper()
-		if err := os.WriteFile(panel, []byte(`{"version":2,"monitoring":`+monitoring+`}`), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write(`{"services":[{"name":"Panel","unit":"panel.service"}]}`)
+	// A 6.x panel file keeps applying until settings are saved by 7.0.
+	write(cfg.Collector.LegacyPanelFile(), `{"version":2,"monitoring":{"cpu_capacity_cores":1,"services":[{"name":"Legacy","unit":"legacy.service"}]}}`)
+	if got := units(); len(got) != 1 || got[0] != "legacy.service" {
+		t.Fatalf("6.x panel settings not applied: %v", got)
+	}
+	write(panel, `{"version":3,"overrides":{"services":[{"name":"Panel","unit":"panel.service"}]}}`)
 	if got := units(); len(got) != 1 || got[0] != "panel.service" {
-		t.Fatalf("panel settings not applied: %v", got)
+		t.Fatalf("saved settings not applied: %v", got)
 	}
 	if readObject(cfg.Collector.SnapshotFile())["config_error"] != nil {
-		t.Fatal("valid panel settings reported as an error")
+		t.Fatal("valid saved settings reported as an error")
 	}
 	// An option-like unit name never reaches a command line.
-	write(`{"services":[{"name":"Panel","unit":"--help.service"}]}`)
+	write(panel, `{"version":3,"overrides":{"services":[{"name":"Panel","unit":"--help.service"}]}}`)
 	if got := units(); len(got) != 1 || got[0] != "file.service" {
-		t.Fatalf("rejected panel settings were used: %v", got)
+		t.Fatalf("rejected settings were used: %v", got)
 	}
 	body, _ := json.Marshal(readObject(cfg.Collector.SnapshotFile())["config_error"])
-	if !strings.Contains(string(body), "Saved panel settings") || strings.Contains(string(body), "--help") {
+	if !strings.Contains(string(body), "Saved settings") || strings.Contains(string(body), "--help") {
 		t.Fatalf("unexpected configuration error: %s", body)
+	}
+}
+
+// A module that is off must cost nothing: no program runs for it and nothing
+// about it is published.
+func TestModulesTurnedOffAreNotCollected(t *testing.T) {
+	cfg := collectorConfig(t)
+	files := cfg.Collector
+	cfg.Monitoring.Directories = []Directory{{Name: "Data", Path: "/srv/data"}}
+	cfg.Monitoring.Tasks = []Job{{Unit: Unit{Name: "Backup", Unit: "backup.service"}, Kind: "systemd", Category: "backup", MaxAgeSeconds: 86400}}
+	cfg.Monitoring.Databases = []Database{{Name: "DB", Kind: "postgres", Service: "example", ServiceFile: "/private/pg", LimitBytes: 1000}}
+	cfg.Monitoring.Software = Software{APT: true}
+	cfg.Monitoring.DiscoverTunnels = true
+	for _, id := range config.ModuleIDs {
+		cfg.Monitoring.Modules[id] = false
+	}
+	var commands []string
+	s := sampler{query: func(_ context.Context, args []string, _ time.Duration, _ map[string]string) ([]byte, error) {
+		commands = append(commands, filepath.Base(args[0]))
+		if filepath.Base(args[0]) == "du" {
+			return []byte("4096\t/srv/data\n"), nil
+		}
+		return []byte("lxc\n"), nil
+	}}
+	collect := func() row {
+		t.Helper()
+		commands = nil
+		if err := s.collect(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		return readObject(files.SnapshotFile())
+	}
+	snapshot := collect()
+	if strings.Join(commands, " ") != "systemd-detect-virt" {
+		t.Fatalf("modules that are off started programs: %v", commands)
+	}
+	for _, section := range []string{"resources", "services", "processes", "tailscale", "directories", "jobs", "databases", "tunnels", "software", "backup_stores"} {
+		if value, present := snapshot[section]; !present || value != nil {
+			t.Fatalf("%s must be null while its module is off: %v", section, value)
+		}
+	}
+	if snapshot["container"] == nil || snapshot["enabled"] != true {
+		t.Fatal("the envelope and allocation are always published")
+	}
+	if _, err := os.Stat(files.HistoryFile()); !os.IsNotExist(err) {
+		t.Fatal("history was recorded with resources and directories off")
+	}
+	var state counters
+	readJSON(files.StateFile(), &state)
+	if len(state.Processes) != 0 || state.CPUUsageUsec != nil || state.Virtualization != "lxc" {
+		t.Fatalf("unexpected state for modules that are off: %+v", state)
+	}
+	// The environment is detected once per boot, not on every run.
+	if collect(); len(commands) != 0 {
+		t.Fatalf("an idle run started programs: %v", commands)
+	}
+
+	// Directory sizes still reach history without resource samples.
+	cfg.Monitoring.Modules[config.ModuleDirectories] = true
+	snapshot = collect()
+	if strings.Join(commands, " ") != "du" || len(rows(snapshot["directories"])) != 1 || snapshot["resources"] != nil {
+		t.Fatalf("only the directory scan should run: %v", commands)
+	}
+	history := historyLines(t, cfg)
+	if len(history) != 1 || history[0]["cpu_percent"] != nil || history[0]["disk_percent"] != nil || history[0]["directory_bytes"].(map[string]any)["Data"] != float64(4096) {
+		t.Fatalf("unexpected directory history: %v", history)
+	}
+	// Within the directory interval the size is reused, not measured again.
+	if collect(); len(commands) != 0 {
+		t.Fatalf("a fresh directory size was measured again: %v", commands)
+	}
+
+	// Turning a module back on starts from a clean first sample.
+	cfg.Monitoring.Modules[config.ModuleResources], cfg.Monitoring.Modules[config.ModuleProcesses] = true, true
+	snapshot = collect()
+	if resources := snapshot["resources"].(map[string]any); resources["cpu_percent"] != nil || resources["disk_percent"] == nil {
+		t.Fatalf("the first resource sample after a pause cannot have a CPU average: %v", resources)
+	}
+	if len(rows(snapshot["processes"].(map[string]any)["items"])) == 0 {
+		t.Fatal("processes were not collected after being turned on")
 	}
 }
 

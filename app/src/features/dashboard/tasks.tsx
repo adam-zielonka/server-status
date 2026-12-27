@@ -1,4 +1,4 @@
-import { TelemetryCard } from '@/components/telemetry-card'
+import { AwaitingCollector, TelemetryCard } from '@/components/telemetry-card'
 import { useState } from 'react'
 import { ExternalLink, Search, Timer } from 'lucide-react'
 import { EmptyState } from '@/components/data-card'
@@ -142,7 +142,9 @@ export function TasksPage({ snapshot, now }: { snapshot?: TelemetrySnapshot; now
         description="Last reported results, freshness deadlines and next scheduled runs."
         action={<Timer className="size-4 text-muted-foreground" />}
       >
-        {jobs.length ? (
+        {snapshot && !snapshot.jobs ? (
+          <AwaitingCollector />
+        ) : jobs.length ? (
           <>
             <div className="mb-4 flex flex-wrap items-center gap-3">
               <div className="relative w-full max-w-xs">
@@ -178,12 +180,12 @@ export function TasksPage({ snapshot, now }: { snapshot?: TelemetrySnapshot; now
           </>
         ) : (
           <EmptyState
-            title="No tasks configured"
-            description="Add systemd tasks or GitHub Actions workflows in Settings."
+            title="No tasks chosen"
+            description="Add systemd tasks or GitHub Actions workflows in Settings → Tasks & backups."
           />
         )}
       </TelemetryCard>
-      <div className="rounded-lg border border-primary/15 bg-primary/3 p-4 text-xs leading-relaxed text-muted-foreground">
+      <div className="rounded-xl border bg-card/40 p-4 text-xs leading-relaxed text-muted-foreground">
         <strong className="font-medium text-foreground">What success means</strong>
         <p className="mt-1">
           Status reflects a task or workflow result. Successful backup jobs do not verify backup

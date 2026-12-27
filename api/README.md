@@ -43,10 +43,11 @@ path supplied with `--config`; `collect` always requires `--config`. Both read
 the same file. Copy [config.minimal.json](../deploy/config.minimal.json) to a
 private location and set `server.users` and `server.secret` before starting.
 The [configuration reference](../docs/configuration.md) describes every field
-and which sections the dashboard's Settings page may change. Configuration is
+and which sections the dashboard's settings may change. Configuration is
 never embedded in the executable. For a complete downloaded-binary installation
 with systemd credentials, see the [installation guide](../docs/installation.md);
-to convert 5.x files, the [6.0 migration](../docs/migration-6.0.md).
+to upgrade from 6.x, the [7.0 migration](../docs/migration-7.0.md); to convert
+5.x files, the [6.0 migration](../docs/migration-6.0.md).
 
 ## Run and CLI
 
@@ -128,8 +129,8 @@ All endpoints except `/api/auth` require authentication via JWT token.
 **GET** `/api/services`
 - Retrieve port check status
 - Returns: Status of `monitoring.ports` (services listening on the configured
-  ports of each configured host). Settings saved in the dashboard apply to the
-  next request.
+  ports of each configured host). Settings changed on the dashboard apply to
+  the next request.
 - Up to 16 connections are checked concurrently, with two-second connection
   timeouts and an eight-second request budget. Cancellation propagates to checks.
   An incomplete batch returns a source error, not an unchecked availability list.
@@ -149,21 +150,28 @@ Both are served from memory until the collector writes a new version, support
 [collector guide](../docs/collector.md) for setup, data semantics and privacy
 boundaries.
 
-## Settings
+## Settings and modules
 
-**GET** `/api/config` returns the monitoring settings in force and read-only
-server facts for the dashboard's Settings page. **PUT** replaces the
-`monitoring` section with validated settings saved under `data_dir/panel/`;
-**DELETE** discards them. Neither can change sign-in, listener or the programs
-the collector may run. See the [API contract](../docs/api-contract.md#settings).
+**GET** `/api/settings` returns the monitoring settings in force, the
+configuration file's defaults, which settings were changed on the dashboard and
+read-only server facts. **PATCH** changes or resets single settings
+(`{"set": {"modules.software": false}, "reset": ["directories"]}`), saved under
+`data_dir/panel/`; **DELETE** discards all of them. None of these can change
+sign-in, the listener or the programs the collector may run. See the
+[API contract](../docs/api-contract.md#settings).
+
+Each endpoint above belongs to one or more
+[modules](../docs/configuration.md#modules) and answers 404 while they are
+turned off: `/api/services` (port checks), `/api/net`, `/api/load-average`,
+`/api/memory`, `/api/file-system` and `/api/history`.
 
 ## Project structure
 
 - `status.go`: CLI, configuration flags, listener and graceful shutdown.
 - `server.go`: API routes and optional embedded dashboard handler.
-- `settings.go`: settings endpoint for the dashboard.
-- `config/`: the shared configuration file, validation, saved panel settings
-  and 5.x conversion.
+- `settings.go`: settings endpoint and the module gate of the other endpoints.
+- `config/`: the shared configuration file, validation, modules, settings
+  changed on the dashboard and conversion of earlier formats.
 - `collector/`: Linux collection and optional integrations, invoked only by CLI.
 - `auth/`: JWT authentication.
 - `mods/`: system metrics, port checks and the snapshot/history reader.

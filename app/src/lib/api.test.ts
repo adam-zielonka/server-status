@@ -4,8 +4,8 @@ import {
   authenticate,
   clearResponseCache,
   fetchEndpoint,
-  resetConfig,
-  saveConfig,
+  resetSettings,
+  patchSettings,
 } from './api'
 import { demoEndpoint, demoTelemetry } from './demo'
 
@@ -136,7 +136,7 @@ describe('typed API client', () => {
     mockResponse({
       data: {
         ...snapshot,
-        jobs: [{ ...snapshot.jobs[0], status: 'success', last_success_at: { toString: 0 } }],
+        jobs: [{ ...snapshot.jobs![0], status: 'success', last_success_at: { toString: 0 } }],
       },
     })
     await expect(fetchEndpoint('telemetry', 'test')).rejects.toThrow('not supported')
@@ -283,42 +283,52 @@ describe('conditional requests', () => {
 
 describe('settings requests', () => {
   it('normalizes empty Go lists and omitted strings before validating settings', async () => {
-    const state = structuredClone(demoEndpoint('config')) as unknown as Record<
+    const state = structuredClone(demoEndpoint('settings')) as unknown as Record<
       string,
       Record<string, unknown>
     >
-    state.monitoring.databases = null as never
-    state.monitoring.services = null as never
-    ;(state.monitoring.ports as Record<string, unknown>).hosts = null
+    state.values.databases = null as never
+    state.defaults.services = null as never
+    ;(state.values.ports as Record<string, unknown>).hosts = null
+    ;(state.values.tunnels as Record<string, unknown>[])[0].hostnames = null
+    delete state.values.cpu_capacity_cores
     delete state.collector.github_config_dir
     delete (state as Record<string, unknown>).updated_at
+    delete (state as Record<string, unknown>).overrides
     mockResponse({ data: state })
-    const config = await fetchEndpoint('config', 'test')
-    expect(config.monitoring.databases).toEqual([])
-    expect(config.monitoring.ports.hosts).toEqual([])
-    expect(config.collector.github_config_dir).toBe('')
-    expect(config.updated_at).toBeNull()
-    mockResponse({ data: { ...state, monitoring: { tailscale: 'yes' } } })
-    await expect(fetchEndpoint('config', 'test')).rejects.toThrow('invalid settings')
+    const settings = await fetchEndpoint('settings', 'test')
+    expect(settings.values.databases).toEqual([])
+    expect(settings.defaults.services).toEqual([])
+    expect(settings.values.ports.hosts).toEqual([])
+    expect(settings.values.tunnels[0].hostnames).toEqual([])
+    expect(settings.values.cpu_capacity_cores).toBeNull()
+    expect(settings.collector.github_config_dir).toBe('')
+    expect(settings.updated_at).toBeNull()
+    expect(settings.overrides).toEqual([])
+    mockResponse({ data: { ...state, values: { modules: 'all' } } })
+    await expect(fetchEndpoint('settings', 'test')).rejects.toThrow('invalid settings')
+    mockResponse({ data: null })
+    await expect(fetchEndpoint('settings', 'test')).rejects.toThrow('invalid settings')
   })
-  it('saves settings with PUT and restores the file with DELETE', async () => {
-    const state = demoEndpoint('config')
-    const fetch = mockResponse({ data: { ...state, source: 'panel' } })
-    expect((await saveConfig(state.monitoring, 'test-token')).source).toBe('panel')
+  it('changes single settings with PATCH and restores all of them with DELETE', async () => {
+    const state = demoEndpoint('settings')
+    const patch = { set: { 'modules.tailscale': false }, reset: ['alerts.cpu_percent'] }
+    const fetch = mockResponse({ data: { ...state, overrides: ['modules.tailscale'] } })
+    expect((await patchSettings(patch, 'test-token')).overrides).toEqual(['modules.tailscale'])
     expect(fetch).toHaveBeenCalledWith(
-      '/api/config',
+      '/api/settings',
       expect.objectContaining({
-        method: 'PUT',
+        method: 'PATCH',
         headers: {
           Authorization: 'Bearer test-token',
           Accept: 'application/json',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ monitoring: state.monitoring }),
+        body: JSON.stringify(patch),
       }),
     )
     const remove = mockResponse({ data: state })
-    expect((await resetConfig('test-token')).source).toBe('file')
+    expect((await resetSettings('test-token')).overrides).toEqual([])
     expect(remove.mock.calls[0][1]).toMatchObject({ method: 'DELETE' })
     expect(remove.mock.calls[0][1].body).toBeUndefined()
   })
@@ -328,7 +338,7 @@ describe('settings requests', () => {
       'monitoring.ports.hosts: at least one host is required',
     ]
     mockResponse({ errors }, 400)
-    const failure = await saveConfig(demoEndpoint('config').monitoring, 'test').catch(
+    const failure = await patchSettings({ set: { services: [] } }, 'test').catch(
       (error: unknown) => error,
     )
     expect(failure).toBeInstanceOf(ApiError)
@@ -340,13 +350,24 @@ describe('settings requests', () => {
     const network = vi.fn()
     vi.stubGlobal('fetch', network)
     const demoApi = await import('./api')
-    const state = await demoApi.fetchEndpoint('config', 'demo')
-    expect(state).toMatchObject({ editable: true, source: 'file' })
-    const saved = await demoApi.saveConfig({ ...state.monitoring, tailscale: false }, 'demo')
-    expect(saved.source).toBe('panel')
-    expect((await demoApi.fetchEndpoint('config', 'demo')).monitoring.tailscale).toBe(false)
-    expect((await demoApi.resetConfig('demo')).monitoring.tailscale).toBe(true)
-    expect((await demoApi.fetchEndpoint('config', 'demo')).source).toBe('file')
+    const state = await demoApi.fetchEndpoint('settings', 'demo')
+    expect(state).toMatchObject({ editable: true, overrides: [], updated_at: null })
+    const saved = await demoApi.patchSettings(
+      { set: { 'modules.tailscale': false, 'alerts.cpu_percent': 85 } },
+      'demo',
+    )
+    // A value equal to its default is not kept as a change.
+    expect(saved.overrides).toEqual(['modules.tailscale'])
+    expect(saved.updated_at).not.toBeNull()
+    expect((await demoApi.fetchEndpoint('settings', 'demo')).values.modules.tailscale).toBe(false)
+    // The synthetic collector follows the modules like the real one.
+    const telemetry = await demoApi.fetchEndpoint('telemetry', 'demo')
+    expect(telemetry.enabled && telemetry.tailscale).toBeNull()
+    expect(telemetry.enabled && telemetry.modules.tailscale).toBe(false)
+    const reset = await demoApi.patchSettings({ reset: ['modules.tailscale'] }, 'demo')
+    expect(reset).toMatchObject({ overrides: [], updated_at: null })
+    await demoApi.patchSettings({ set: { discover_tunnels: true } }, 'demo')
+    expect((await demoApi.resetSettings('demo')).values.discover_tunnels).toBe(false)
     expect(network).not.toHaveBeenCalled()
   })
 })

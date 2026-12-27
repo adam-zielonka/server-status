@@ -39,15 +39,16 @@ Read the current [build and CLI guide](../../../api/README.md),
   data. Public fixtures and demo assets must remain synthetic.
   `python3 scripts/smoke-release.py <native-binary> --validator
   app/scripts/validate-telemetry.mjs` exercises this path: importing history
-  from a 5.x snapshot, repeated collection, the settings panel round trip and
-  conditional/compressed responses. It stores host-derived samples only in a
+  from a 5.x snapshot, repeated collection, the 6.x settings import, a settings
+  and module round trip and conditional/compressed responses. It stores host-derived samples only in a
   temporary directory and removes them.
   `sh scripts/check-contract.sh` separately validates synthetic Go producer output
   (telemetry, history and settings) against the actual frontend validator; it
   runs in CI and `make test`.
-- 6.0 changed the configuration file format. A release that changes it again
-  must keep `config migrate` (or an equivalent) working from the previous
-  format, and state in the migration guide what an operator has to move.
+- 6.0 and 7.0 changed the configuration file format (7.0 still reads format 2
+  and the settings file saved by 6.x). A release that changes it again must
+  keep `config migrate` (or an equivalent) working from the previous format,
+  and state in the migration guide what an operator has to move.
 - 5.0 rejects legacy JWTs. Check successful fresh authentication and expiration,
   and document the required sign-in. Configuration changes take effect after
   API restart; restoring previous credentials can revive their unexpired tokens.

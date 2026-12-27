@@ -8,7 +8,8 @@ binary and SHA256SUMS from the
 [release](https://github.com/adam-zielonka/server-status/releases), verify the
 binary against that release's checksum, and substitute its local filename below.
 Obtain the example configuration and units from the same release source tree.
-Upgrading from 5.x? Follow the [migration guide](migration-6.0.md) instead.
+Upgrading from 6.x? See the [7.0 migration guide](migration-7.0.md); from 5.x,
+the [6.0 guide](migration-6.0.md) first.
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
@@ -35,7 +36,8 @@ The minimal configuration records core samples and needs no optional source.
 [`deploy/config.example.json`](../deploy/config.example.json) is a catalog of
 every section, not a ready-to-run configuration; the
 [configuration reference](configuration.md) explains each field. Most of the
-`monitoring` section can also be edited later on the dashboard's Settings page.
+`monitoring` section can also be changed later in the dashboard's settings,
+where parts you do not need can be turned off.
 To run without the collector, remove the `collector` section and do not enable
 the collector units.
 
@@ -62,7 +64,7 @@ journalctl -u server-status-collector.service -n 20 --no-pager
 | `/etc/server-status/config.json` | root, 0600 in a 0700 directory | the only configuration file; the service receives a private copy through `LoadCredential` |
 | `/var/lib/server-status/` | root:server-status, 2750 | collector output; the service group may read the snapshot and history |
 | `/var/lib/server-status/state.json` | root, 0600 | collector counters, not readable by the service |
-| `/var/lib/server-status/panel/` | server-status, 0700 | settings saved in the dashboard; created by the service unit |
+| `/var/lib/server-status/panel/` | server-status, 0700 | settings changed on the dashboard; created by the service unit |
 
 Root must own and control the executable, the configuration and every program
 listed in `collector.commands`. The service account can write only the panel
@@ -70,25 +72,28 @@ directory; the collector validates what it finds there on every run and falls
 back to the file's `monitoring` section if it is not acceptable. See
 [who may change what](configuration.md#who-may-change-what).
 
-## Settings page
+## Dashboard settings
 
-The dashboard's Settings page can save changes when two things are true: the
+Settings that belong to the server (modules, alerts, monitored items, check
+intervals) can be changed on the dashboard when two things are true: the
 configuration has a `collector.data_dir`, and the service account can write the
 `panel` directory inside it. The supplied `server-status.service` creates that
 directory through `StateDirectory=server-status/panel`. With another service
 manager, create it yourself, owned by the service account with mode 0700, and
-leave the data directory itself owned by the collector's account. Otherwise the
-page is read-only and shows the configuration in force.
+leave the data directory itself owned by the collector's account. Otherwise
+those settings are read-only and show the configuration in force. Settings that
+belong to a browser (appearance, hidden modules, Overview sections) always
+work.
 
-To turn the panel off, keep `/var/lib/server-status/panel` unwritable for the
-service account (for example owned by root). To discard what was saved there,
-use "Restore file configuration" on the page or delete
-`panel/monitoring.json`; the file's `monitoring` section applies again.
+To keep server settings read-only, keep `/var/lib/server-status/panel`
+unwritable for the service account (for example owned by root). To discard what
+was changed, use "Restore defaults" in the settings or delete
+`panel/settings.json`; the file's `monitoring` section applies again.
 
 After changing `server` or `collector` in the file, validate and restart the
 service. Changes to `monitoring` in the file are picked up by the collector on
-its next run and by the service after a restart, unless settings saved in the
-dashboard replace that section. The service reads host `/proc` metrics, the
+its next run and by the service after a restart, except for the settings that
+were changed on the dashboard. The service reads host `/proc` metrics, the
 snapshot and the history; the supplied unit does not hide `/proc`. Local
 process visibility still depends on host `/proc` permissions.
 

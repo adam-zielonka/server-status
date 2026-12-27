@@ -1,4 +1,4 @@
-import type { Monitoring } from '@/types'
+import type { SettingsPatch, SettingsState } from '@/types'
 import { formatBytes, formatDuration, isNumber } from './format'
 
 // The settings form is described by data: every list in the monitoring
@@ -25,6 +25,8 @@ export interface ListSection {
   item: string
   fields: Field[]
   create: () => Row
+  // One line that tells entries of the list apart.
+  summary: (row: Row) => string
 }
 
 const duration = (value: unknown) =>
@@ -41,29 +43,23 @@ const user: Field = {
   placeholder: 'System',
 }
 
-export const intervalFields: Field[] = [
-  { key: 'directories_seconds', label: 'Directory scans', type: 'number', hint: duration },
-  {
-    key: 'remote_seconds',
-    label: 'GitHub workflows and databases',
-    type: 'number',
-    hint: duration,
-  },
-  { key: 'software_seconds', label: 'Software updates', type: 'number', hint: duration },
-]
+const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+const parts = (...values: unknown[]): string =>
+  values.filter((value) => typeof value === 'string' && value).join(' · ')
 
 export function listSections(commands: string[]): ListSection[] {
   return [
     {
       id: 'ports.services',
-      title: 'Listening ports',
-      description: 'TCP ports checked on every listed host. Shown under Services.',
+      title: 'Ports',
+      description: 'TCP ports checked on every listed host.',
       item: 'port',
       fields: [
         { key: 'name', label: 'Name', type: 'text', placeholder: 'SSH' },
         { key: 'port', label: 'Port', type: 'number', placeholder: '22' },
       ],
       create: () => ({ name: '', port: null }),
+      summary: (row) => (isNumber(row.port) ? `TCP ${row.port}` : ''),
     },
     {
       id: 'services',
@@ -77,6 +73,7 @@ export function listSections(commands: string[]): ListSection[] {
         user,
       ],
       create: () => ({ name: '', unit: '' }),
+      summary: (row) => parts(row.unit, text(row.user) && `user ${text(row.user)}`),
     },
     {
       id: 'directories',
@@ -88,6 +85,7 @@ export function listSections(commands: string[]): ListSection[] {
         { key: 'path', label: 'Path', type: 'text', placeholder: '/var/log' },
       ],
       create: () => ({ name: '', path: '' }),
+      summary: (row) => text(row.path),
     },
     {
       id: 'tasks',
@@ -152,6 +150,12 @@ export function listSections(commands: string[]): ListSection[] {
         unit: '',
         max_age_seconds: 86400,
       }),
+      summary: (row) =>
+        parts(
+          row.kind === 'github' ? 'GitHub Actions' : 'systemd',
+          row.kind === 'github' ? parts(row.repository, row.workflow) : row.unit,
+          isNumber(row.max_age_seconds) && `overdue after ${formatDuration(row.max_age_seconds)}`,
+        ),
     },
     {
       id: 'databases',
@@ -196,6 +200,11 @@ export function listSections(commands: string[]): ListSection[] {
         },
       ],
       create: () => ({ name: '', kind: 'postgres', limit_bytes: null }),
+      summary: (row) =>
+        parts(
+          { postgres: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB' }[text(row.kind)],
+          isNumber(row.limit_bytes) && `capacity ${formatBytes(row.limit_bytes)}`,
+        ),
     },
     {
       id: 'tunnels',
@@ -215,6 +224,11 @@ export function listSections(commands: string[]): ListSection[] {
         { key: 'expected_connections', label: 'Expected connections', type: 'number' },
       ],
       create: () => ({ name: '', hostnames: [], metrics_port: null, expected_connections: 4 }),
+      summary: (row) =>
+        parts(
+          isNumber(row.metrics_port) && `metrics port ${row.metrics_port}`,
+          Array.isArray(row.hostnames) && row.hostnames.join(', '),
+        ),
     },
     {
       id: 'backup_stores',
@@ -232,10 +246,11 @@ export function listSections(commands: string[]): ListSection[] {
         { key: 'max_age_seconds', label: 'Stale after', type: 'number', hint: duration },
       ],
       create: () => ({ name: '', status_file: '', max_age_seconds: 1800 }),
+      summary: (row) => text(row.status_file),
     },
     {
       id: 'software.tools',
-      title: 'Software versions',
+      title: 'Tools',
       description:
         'Installed tools compared with their release source. A tool runs only through a command registered in the configuration file.',
       item: 'tool',
@@ -298,6 +313,19 @@ export function listSections(commands: string[]): ListSection[] {
         },
       ],
       create: () => ({ name: '', kind: 'npm', command: '', package: '' }),
+      summary: (row) =>
+        parts(
+          {
+            npm: 'npm registry',
+            github: 'GitHub releases',
+            node: 'Node.js',
+            go: 'Go',
+            apt: 'APT package',
+            manual: 'Installed version only',
+          }[text(row.kind)],
+          row.package,
+          row.repository,
+        ),
     },
   ]
 }
@@ -341,8 +369,6 @@ export function canonical(value: unknown): string {
   return JSON.stringify(normalize(value))
 }
 
-export const sameSettings = (a: Monitoring, b: Monitoring): boolean => canonical(a) === canonical(b)
-
 // The server prefixes each rejected setting with its path, for example
 // "monitoring.services[1].unit: must be a systemd unit name".
 export function errorsByPath(messages: string[]): Record<string, string> {
@@ -356,4 +382,50 @@ export function errorsByPath(messages: string[]): Record<string, string> {
 
 export function parseList(text: string): string[] {
   return text.split(/[\s,]+/).filter(Boolean)
+}
+
+// What the settings look like once a request is accepted. The interface shows
+// this at once and the server's answer replaces it.
+export function applyPatch(state: SettingsState, patch: SettingsPatch): SettingsState {
+  let values = state.values
+  const overrides = new Set(state.overrides)
+  for (const path of patch.reset || []) {
+    values = setPath(values, path, getPath(state.defaults, path))
+    overrides.delete(path)
+  }
+  for (const [path, value] of Object.entries(patch.set || {})) {
+    values = setPath(values, path, value)
+    if (canonical(value) === canonical(getPath(state.defaults, path))) overrides.delete(path)
+    else overrides.add(path)
+  }
+  return { ...state, values, overrides: [...overrides].sort() }
+}
+
+// Puts back what a rejected request changed and leaves later changes alone.
+export function revertPatch(
+  state: SettingsState,
+  before: SettingsState,
+  patch: SettingsPatch,
+): SettingsState {
+  let values = state.values
+  const overrides = new Set(state.overrides)
+  for (const path of [...(patch.reset || []), ...Object.keys(patch.set || {})]) {
+    values = setPath(values, path, getPath(before.values, path))
+    if (before.overrides.includes(path)) overrides.add(path)
+    else overrides.delete(path)
+  }
+  return { ...state, values, overrides: [...overrides].sort() }
+}
+
+export const patchPaths = (patch: SettingsPatch): string[] => [
+  ...(patch.reset || []),
+  ...Object.keys(patch.set || {}),
+]
+
+// The server's messages about one setting, without its path prefix.
+export function errorsFor(path: string, messages: string[]): string[] {
+  const prefix = `monitoring.${path}`
+  return messages
+    .filter((message) => message.startsWith(prefix) && /^[.:[]/.test(message.slice(prefix.length)))
+    .map((message) => message.slice(prefix.length).replace(/^[^:]*:\s*/, '') || message)
 }

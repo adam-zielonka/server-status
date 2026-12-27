@@ -1,4 +1,6 @@
-import type { Endpoint } from '@/types'
+// A relative path with its extension: the contract check runs this file in
+// Node without a build.
+import { moduleIds, type Endpoint } from '../types.ts'
 
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value)
@@ -59,17 +61,20 @@ const historyPoint = (row: Record<string, unknown>): boolean =>
     (directories) => record(directories) && Object.values(directories).every(number),
   )
 
+const validModules = (value: unknown): boolean =>
+  record(value) && moduleIds.every((id) => boolean(value[id]))
+
 function validTelemetry(value: Record<string, unknown>): boolean {
   if (value.enabled === false) return true
   if (
     value.enabled !== true ||
-    value.schema_version !== 2 ||
+    value.schema_version !== 3 ||
     !timestamp(value.collected_at) ||
     !number(value.sample_interval_seconds) ||
     value.sample_interval_seconds <= 0 ||
     !optional(value.config_error, string) ||
-    !record(value.resources) ||
-    !historyPoint(value.resources)
+    !validModules(value.modules) ||
+    !optional(value.resources, (point) => record(point) && historyPoint(point))
   )
     return false
   const c = value.container
@@ -98,41 +103,45 @@ function validTelemetry(value: Record<string, unknown>): boolean {
   )
     return false
   if (
-    !record(p) ||
-    !optional(p.sample_seconds, number) ||
-    !string(p.cpu_basis) ||
-    !fields(p, ['items', 'groups'], (rows) =>
-      array(
-        rows,
-        (row) =>
-          text(row, ['name']) &&
-          numbers(row, ['pid', 'rss_bytes']) &&
-          optional(row.cpu_percent, number) &&
-          fields(
-            row,
-            [
-              'ppid',
-              'instance_pid',
-              'browser_instance_pid',
-              'browser_instance_count',
-              'process_count',
-            ],
-            (field) => optional(field, number),
-          ) &&
-          optional(
-            row.group_kind,
-            (kind) => string(kind) && ['service', 'browser', 'process'].includes(kind),
-          ) &&
-          fields(row, ['service', 'parent_name', 'instance_name'], (field) =>
-            optional(field, string),
-          ) &&
-          optional(row.member_pids, (members) => Array.isArray(members) && members.every(number)),
-      ),
-    )
+    p != null &&
+    (!record(p) ||
+      !optional(p.sample_seconds, number) ||
+      !string(p.cpu_basis) ||
+      !fields(p, ['items', 'groups'], (rows) =>
+        array(
+          rows,
+          (row) =>
+            text(row, ['name']) &&
+            numbers(row, ['pid', 'rss_bytes']) &&
+            optional(row.cpu_percent, number) &&
+            fields(
+              row,
+              [
+                'ppid',
+                'instance_pid',
+                'browser_instance_pid',
+                'browser_instance_count',
+                'process_count',
+              ],
+              (field) => optional(field, number),
+            ) &&
+            optional(
+              row.group_kind,
+              (kind) => string(kind) && ['service', 'browser', 'process'].includes(kind),
+            ) &&
+            fields(row, ['service', 'parent_name', 'instance_name'], (field) =>
+              optional(field, string),
+            ) &&
+            optional(row.member_pids, (members) => Array.isArray(members) && members.every(number)),
+        ),
+      ))
   )
     return false
+  // A section is null while its module is turned off.
+  const section = (rows: unknown, valid: (row: Record<string, unknown>) => boolean): boolean =>
+    rows == null || array(rows, valid)
   return (
-    array(
+    section(
       value.services,
       (row) =>
         text(row, ['id', 'name', 'unit', 'scope', 'state']) &&
@@ -142,12 +151,12 @@ function validTelemetry(value: Record<string, unknown>): boolean {
           optional(field, number),
         ),
     ) &&
-    array(
+    section(
       value.directories,
       (row) =>
         string(row.name) && optional(row.bytes, number) && optional(row.collected_at, timestamp),
     ) &&
-    array(
+    section(
       value.jobs,
       (row) =>
         text(row, ['name', 'kind', 'status']) &&
@@ -278,13 +287,16 @@ const optionalText = (value: Record<string, unknown>, names: string[]): boolean 
 function validMonitoring(m: unknown): boolean {
   return (
     record(m) &&
+    validModules(m.modules) &&
+    record(m.alerts) &&
+    numbers(m.alerts, ['cpu_percent', 'memory_percent', 'disk_percent', 'tailscale_key_days']) &&
+    boolean(m.alerts.software_updates) &&
     record(m.ports) &&
     strings(m.ports.hosts) &&
     array(m.ports.services, (row) => string(row.name) && number(row.port)) &&
     record(m.intervals) &&
     numbers(m.intervals, ['directories_seconds', 'remote_seconds', 'software_seconds']) &&
     optional(m.cpu_capacity_cores, number) &&
-    boolean(m.tailscale) &&
     array(m.services, (row) => text(row, ['name', 'unit']) && optionalText(row, ['user'])) &&
     array(m.directories, (row) => text(row, ['name', 'path'])) &&
     array(
@@ -328,14 +340,15 @@ function validMonitoring(m: unknown): boolean {
   )
 }
 
-function validConfig(value: unknown): boolean {
+function validSettings(value: unknown): boolean {
   return (
     record(value) &&
     boolean(value.editable) &&
-    oneOf(value.source, ['file', 'panel']) &&
     optional(value.updated_at, timestamp) &&
     optional(value.error, string) &&
-    validMonitoring(value.monitoring) &&
+    validMonitoring(value.values) &&
+    validMonitoring(value.defaults) &&
+    strings(value.overrides) &&
     record(value.server) &&
     string(value.server.listen) &&
     number(value.server.session_ttl_seconds) &&
@@ -359,8 +372,8 @@ export function validEndpoint(endpoint: Endpoint, value: unknown): boolean {
       return record(value) && validTelemetry(value)
     case 'history':
       return array(value, historyPoint)
-    case 'config':
-      return validConfig(value)
+    case 'settings':
+      return validSettings(value)
     case 'system':
       return (
         record(value) &&

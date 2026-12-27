@@ -39,6 +39,16 @@ function demoTelemetry(now = Date.now()) {
   })
 }
 
+// The pages are in a sidebar on wide screens and behind a menu on narrow ones.
+async function goTo(page: Page, hash: string) {
+  if (page.viewportSize()!.width < 1024)
+    await page.getByRole('button', { name: 'Open menu' }).click()
+  await page
+    .getByRole('navigation', { name: 'Main navigation' })
+    .locator(`a[href="#${hash}"]`)
+    .click()
+}
+
 const chart = (page: Page) =>
   page
     .locator('[data-slot="card"]')
@@ -104,7 +114,7 @@ test('resource series remain identifiable with gaps, overlap, keyboard and a sam
   await expect(curves(page).nth(1)).toHaveAttribute('stroke-dasharray', '8 4')
   await expect(curves(page).nth(2)).toHaveAttribute('stroke-dasharray', '2 4')
   expect(await curves(page).first().getAttribute('d')).toMatch(/M.*M/)
-  await expect(page.getByText('No system services configured for monitoring')).toBeVisible()
+  await expect(page.getByText('No services chosen', { exact: true })).toBeVisible()
   for (const [hours, count] of [
     ['1h', 61],
     ['6h', 361],
@@ -192,13 +202,7 @@ test('actual axis and error text contrast passes in both themes, including grays
       }
       await page.evaluate(() => (document.documentElement.style.filter = ''))
     }
-    await page
-      .getByRole('navigation', {
-        name: page.viewportSize()!.width < 1024 ? 'Mobile navigation' : 'Main navigation',
-        exact: true,
-      })
-      .locator('a[href="#storage"]')
-      .click()
+    await goTo(page, 'storage')
     for (const message of ['Synthetic database error', 'Synthetic directory error']) {
       await expect(page.getByText(message, { exact: true })).toBeVisible()
       const result = await contrast(
@@ -212,13 +216,7 @@ test('actual axis and error text contrast passes in both themes, including grays
       expect(result.grayscaleRatio).toBeGreaterThanOrEqual(4.5)
       console.log(JSON.stringify({ theme, kind: message, ...result }))
     }
-    await page
-      .getByRole('navigation', {
-        name: page.viewportSize()!.width < 1024 ? 'Mobile navigation' : 'Main navigation',
-        exact: true,
-      })
-      .locator('a[href="#overview"]')
-      .click()
+    await goTo(page, 'overview')
     await expect(curves(page)).toHaveCount(3, { timeout: 15000 })
   }
 })
@@ -227,7 +225,7 @@ test('empty history and stale empty services retain honest states', async ({ pag
   await stress(page, 'empty')
   await page.goto('/')
   await expect(chart(page).getByText('History is collecting')).toBeVisible({ timeout: 15000 })
-  await expect(page.getByText('No system services configured for monitoring')).toBeVisible()
+  await expect(page.getByText('No services chosen', { exact: true })).toBeVisible()
 })
 
 test('stale monitoring is not presented as healthy empty services', async ({ page }) => {

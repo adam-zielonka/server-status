@@ -28,7 +28,7 @@ export function MetricCard({
     <Card
       role="group"
       aria-label={title}
-      className={cn('gap-0 border-border/80 py-0 shadow-xs', className)}
+      className={cn('gap-0 rounded-xl py-0 shadow-none', className)}
     >
       <CardContent className="p-4 sm:p-5">
         <div className="mb-4 flex items-center justify-between gap-2">

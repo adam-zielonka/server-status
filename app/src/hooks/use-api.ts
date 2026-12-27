@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { useAuth } from '@/features/auth/auth-context'
+import { usePreferences } from '@/hooks/use-preferences'
 import { ApiError, fetchEndpoint } from '@/lib/api'
 import type { Endpoint } from '@/types'
 
@@ -17,14 +18,18 @@ export function useMetricSourceErrors(): number {
   return useSyncExternalStore(subscribe, count, count)
 }
 
-export function useApi<K extends Endpoint>(endpoint: K, enabled = true, interval = 30000) {
+// Readings reload at the pace chosen on this device; `slowest` keeps a source
+// that changes rarely from being asked more often than that many seconds.
+export function useApi<K extends Endpoint>(endpoint: K, enabled = true, slowest = 0) {
   const { session, signOut } = useAuth()
+  const { refreshSeconds } = usePreferences()
+  const interval = refreshSeconds ? Math.max(refreshSeconds, slowest) * 1000 : 0
   const query = useQuery({
     queryKey: ['metrics', endpoint],
     queryFn: ({ signal }) => fetchEndpoint(endpoint, session?.token || '', signal),
     enabled: Boolean(session) && enabled,
-    refetchInterval: interval,
-    staleTime: interval / 2,
+    refetchInterval: interval || false,
+    staleTime: interval ? interval / 2 : 15000,
     retry: (count, error) => !(error instanceof ApiError && error.status === 401) && count < 1,
   })
   useEffect(() => {

@@ -1,5 +1,5 @@
 import { useTelemetrySource, TelemetrySource } from '@/hooks/use-telemetry-source'
-import { DataCard, type DataCardProps } from '@/components/data-card'
+import { DataCard, EmptyState, type DataCardProps } from '@/components/data-card'
 
 export const TelemetrySourceProvider = TelemetrySource.Provider
 
@@ -17,5 +17,16 @@ export function TelemetryCard({ children, ...props }: DataCardProps) {
     >
       {unavailable && source.error ? null : children}
     </DataCard>
+  )
+}
+
+// A module that was just turned on has nothing to show until the collector
+// has run with it once.
+export function AwaitingCollector() {
+  return (
+    <EmptyState
+      title="Waiting for the next collector run"
+      description="This was turned on a moment ago. Its first readings arrive with the next sample."
+    />
   )
 }

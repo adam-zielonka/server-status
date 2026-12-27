@@ -11,10 +11,21 @@ import (
 	"strings"
 )
 
-// Migrate converts the two 5.x files (API configuration and, optionally, the
-// collector configuration) into one version-2 document. It returns notes about
-// manual follow-up steps. The result is validated like any other file.
+// Migrate converts an older configuration into the current format: either a
+// version 2 file (6.x), or the two 5.x files (API configuration and,
+// optionally, the collector configuration). It returns notes about manual
+// follow-up steps. The result is validated like any other file.
 func Migrate(apiPath, collectorPath string) (*Config, []string, error) {
+	if body, err := os.ReadFile(apiPath); err == nil && !legacyShape(body) && collectorPath == "" {
+		cfg, err := Load(apiPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return cfg, []string{
+			"Version 2 files keep working unchanged; replacing the file is optional.",
+			"Settings changed on the dashboard are stored separately and are not part of this file.",
+		}, nil
+	}
 	var api struct {
 		Listen struct {
 			Host string `json:"host"`
@@ -38,7 +49,7 @@ func Migrate(apiPath, collectorPath string) (*Config, []string, error) {
 	if err := readLegacy(apiPath, &api); err != nil {
 		return nil, nil, errors.New("5.x API configuration could not be read as JSON")
 	}
-	cfg := &Config{Version: Version}
+	cfg := &Config{Version: Version, Monitoring: DefaultMonitoring()}
 	var notes []string
 	cfg.Server.Listen = net.JoinHostPort(api.Listen.Host, strconv.Itoa(api.Listen.Port))
 	cfg.Server.Secret = api.Auth.Secret
@@ -112,7 +123,7 @@ func Migrate(apiPath, collectorPath string) (*Config, []string, error) {
 		cfg.Collector.Commands = old.Commands
 		m := &cfg.Monitoring
 		m.Intervals = Intervals{DirectoriesSeconds: old.DirectoryInterval, RemoteSeconds: old.GitHubInterval}
-		m.CPUCapacityCores, m.Tailscale = old.CPUCapacityCores, old.Tailscale
+		m.CPUCapacityCores, m.Modules[ModuleTailscale] = old.CPUCapacityCores, old.Tailscale
 		m.Services, m.Directories, m.BackupStores = old.Units, old.Directories, old.BackupStores
 		for _, job := range old.Jobs {
 			m.Tasks = append(m.Tasks, Job{Unit: job.Unit, Kind: job.Kind, Category: job.Category, Timer: job.Timer,

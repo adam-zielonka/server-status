@@ -60,24 +60,36 @@ outside the checkout. See the [collector privacy guide](../docs/collector.md).
 ## Application structure
 
 - `src/types.ts`: API and monitoring contracts.
-- `src/lib/`: typed API client, formatting, health/history rules, session storage
-  and synthetic demo data.
-- `src/hooks/use-api.ts`: shared TanStack Query fetching, cancellation, retries,
-  cache and automatic refresh.
+- `src/lib/modules.ts`: the modules of the dashboard: which page each belongs
+  to and what it needs. `src/lib/navigation.ts` derives pages and routes from
+  them, so a page without a visible module leaves the navigation.
+- `src/lib/preferences.ts`: settings of this browser (appearance, start page,
+  refresh interval, hidden modules, Overview sections), stored sparsely in
+  local storage.
+- `src/lib/settings-catalog.ts`: every setting with its section, title and
+  description; the settings pages and their search are built from it.
+- `src/lib/settings.ts`: the data that describes each list of monitored items;
+  all of them render through one editor.
+- `src/lib/`: also the typed API client, formatting, health/history rules,
+  session storage and synthetic demo data.
+- `src/hooks/`: TanStack Query fetching with cancellation, retries, cache and
+  automatic refresh; server settings with optimistic changes; preferences.
 - `src/features/auth/`: sign-in, session validation and logout.
-- `src/features/dashboard/`: overview, services, processes, storage, network,
-  system, software, scheduled tasks and settings.
-- `src/lib/settings.ts`: the data that describes the Settings form; every list of
-  monitored items renders through one editor.
+- `src/features/dashboard/`: overview sections, services, processes, storage,
+  network, system, software and scheduled tasks.
+- `src/features/settings/`: the settings area: rows, list editor and sections.
 - `src/components/`: shared shell, cards, tables and status indicators.
 - `src/components/ui/`: locally owned TypeScript shadcn/ui components from the
   official registry. Components use the shared `cn` utility and CSS theme tokens.
-- `src/index.css`: Tailwind setup, light/dark themes and reduced-motion defaults.
+- `src/index.css`: Tailwind setup, light/dark themes, accent colors and
+  reduced-motion defaults.
 
-The interface uses one card/table/navigation system throughout, with responsive
-navigation, keyboard-accessible controls and a stored light/dark theme preference.
-The authenticated dashboard and history charts are loaded separately. History charts preserve recording gaps and never synthesize
-missing samples. Metrics refresh every 30 seconds while the dashboard is active.
+The interface uses one card/table/navigation system throughout: a sidebar on
+wide screens, a menu on narrow ones, keyboard-accessible controls and a stored
+appearance. The authenticated dashboard, the settings area and history charts
+are loaded separately. History charts preserve recording gaps and never
+synthesize missing samples. Metrics refresh every 30 seconds while the
+dashboard is active, or at the interval chosen in the settings.
 The snapshot carries the current resource sample; the 24-hour series comes from
 `/api/history`, requested every minute and only by the views that chart it
 (Overview and Storage). Both use `ETag` revalidation held in memory, so an
@@ -90,12 +102,24 @@ distinct states, and stale readings are labeled. Current resource cards fall bac
 to basic API readings when their collector samples are old. API data is validated
 before rendering; requests retain a 15-second timeout alongside cancellation.
 
-Settings edits the server's monitoring settings through `/api/config`: what is
-checked, how often, and which registered command a software check uses. The
-server validates every save and its messages are shown beside the affected
-fields. Sign-in, the listener and the programs the collector may run are shown
-read-only; they are managed in the root-owned configuration file. Unsaved edits
-survive a visit to another view. In demo mode, changes stay in the browser tab.
+### Modules and settings
+
+Everything the dashboard shows belongs to a module. A module is visible when
+the server has it on and this browser has not hidden it; otherwise its cards,
+its issues and, when nothing else is left on a page, the page itself are not
+rendered and its endpoints are not requested. The Overview is a list of
+sections with the same rule plus a per-browser switch.
+
+Settings open as their own area (`#settings/<section>`) with a sidebar of
+sections and a search over every setting. A change is applied at once: server
+settings are sent to `PATCH /api/settings` one request at a time with an
+optimistic update that is rolled back if the server rejects it, and its
+messages are shown beside the affected setting. A setting that differs from its
+default offers "Reset to default"; "Restore defaults" covers the server, this
+browser or both. Each section states whether it applies to this server or this
+device. Sign-in, the listener and the programs the collector may run are shown
+read-only; they are managed in the root-owned configuration file. In demo mode,
+server settings stay in the browser tab.
 
 JWT login persists only the username and token, never passwords. Corrupted or
 blocked browser storage is handled. Logout and HTTP 401 clear
@@ -118,17 +142,18 @@ pnpm build
 `pnpm test` runs once; use `pnpm test:watch` during development. Vitest and Testing
 Library cover login/logout, expired sessions, network failures, API validation, navigation, filtering/sorting, disabled collectors,
 theme switching, browser history, actionable issues, pagination, source recovery, task freshness, chart gaps, formatting and synthetic-only demo
-requests, conditional requests and the settings form. Test fixtures contain example data only.
+requests, conditional requests, modules, preferences and every kind of setting. Test fixtures contain example data only.
 
-`node scripts/validate-telemetry.mjs <file> [telemetry|history|config]` checks a
+`node scripts/validate-telemetry.mjs <file> [telemetry|history|settings]` checks a
 JSON file against the dashboard's runtime validator and prints only `PASS` or
 `FAIL`; the repository's contract check feeds it collector-generated fixtures.
 
-Playwright checks all nine views in Chromium at phone, small-phone, landscape
-and desktop sizes. It verifies that navigation stays visible after view changes
-and scrolling, avoids page-wide horizontal overflow, and exercises browser
-history, deep links, keyboard focus, theme persistence, sign-out, version links
-and editing, saving and restoring settings. CI installs Chromium and runs these checks against the synthetic demo.
+Playwright checks every page and settings section in Chromium at phone,
+small-phone, landscape and desktop sizes. It verifies that navigation stays in
+reach after view changes and scrolling, avoids page-wide horizontal overflow,
+and exercises browser history, deep links, keyboard focus, appearance
+persistence, sign-out, version links, turning modules and Overview sections off,
+editing monitored items, searching settings and restoring defaults. CI installs Chromium and runs these checks against the synthetic demo.
 
 Use `pnpm format` to apply Prettier. Add or update shadcn components using
 `pnpm dlx shadcn@latest add <component>`; review generated changes and keep imports

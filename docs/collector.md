@@ -58,8 +58,14 @@ views show disabled states.
 Configure `monitoring.services` for long-running units, `directories` for disk
 growth, and `tasks` for systemd oneshots and GitHub Actions workflows.
 Service/task entries accept an optional `user` for a user service manager;
-tasks accept a `timer`. The same lists can be edited on the dashboard's
-Settings page; the collector applies saved settings on its next run.
+tasks accept a `timer`. The same lists can be edited in the dashboard's
+settings; the collector applies a change on its next run.
+
+Every source belongs to a [module](configuration.md#modules). A module that is
+turned off is not measured: its section of the snapshot is `null`, no command
+is run for it and its configured entries are kept for when it returns. Turn
+off what a host does not have (for example `databases` or `tunnels`) instead of
+leaving empty cards on the dashboard.
 
 The timer defaults to 60 seconds. Keep `collector.sample_interval_seconds`
 equal to `OnUnitActiveSec` if changing it. Directory scans default to 15
@@ -161,9 +167,10 @@ sources without exposing credentials.
 - A successful inactive oneshot is a successful task. Known successful runs are
   retained across later observed failures. Workflow success reports metadata;
   backup contents and restoreability require separate verification.
-- The UI polls every 30 seconds. Indicators flag stale data, unhealthy services,
-  resource pressure, expiring node keys and failed/overdue tasks. They do not
-  send outbound notifications.
+- The UI polls every 30 seconds unless a browser chooses another interval.
+  Indicators flag stale data, unhealthy services, resource pressure above the
+  configured [alerts](configuration.md#alerts), expiring node keys and
+  failed/overdue tasks. They do not send outbound notifications.
 
 ## Validation and disabling
 
@@ -175,7 +182,9 @@ systemctl status server-status-collector.timer
 journalctl -u server-status-collector.service -n 20 --no-pager
 ```
 
-Disable with `systemctl disable --now server-status-collector.timer`, remove
+To stop a single source, turn its module off in the dashboard's settings or in
+`monitoring.modules`. To stop the collector altogether, run
+`systemctl disable --now server-status-collector.timer`, remove
 the `collector` section from the configuration, and restart the API.
 History remains on disk; remove it separately only when intended. Do not reset
 unrelated Tailscale Serve mappings.

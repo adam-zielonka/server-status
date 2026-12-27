@@ -11,7 +11,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/data-card'
 import { chartHistory, hasFullHistoryWindow, latestHistoryPoint } from '@/lib/monitoring'
-import { formatDuration, formatPercent } from '@/lib/format'
+import { formatDate, formatDateTime, formatDuration, formatPercent, formatTime } from '@/lib/format'
 import type { TelemetrySnapshot } from '@/types'
 
 const config = {
@@ -167,11 +167,7 @@ export default function ResourceHistory({
                 minTickGap={55}
                 tickMargin={10}
                 tickFormatter={(value: number) =>
-                  new Date(value).toLocaleString('en', {
-                    ...(hours === '24' ? { month: 'short' as const, day: 'numeric' as const } : {}),
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })
+                  hours === '24' ? formatDate(value) : formatTime(value)
                 }
               />
               <YAxis
@@ -187,7 +183,7 @@ export default function ResourceHistory({
                 content={
                   <ChartTooltipContent
                     labelFormatter={(_label, payload) =>
-                      new Date(Number(payload[0]?.payload?.timestamp)).toLocaleString('en')
+                      formatDateTime(Number(payload[0]?.payload?.timestamp))
                     }
                     formatter={(value, name) => (
                       <div className="flex min-w-28 justify-between gap-4">
@@ -263,9 +259,7 @@ export default function ResourceHistory({
                   {tableRows.map((row, index) => (
                     <tr key={`${row.at}-${index}`} className="border-t">
                       <th scope="row" className="p-2 font-normal">
-                        <time dateTime={row.at}>
-                          {new Date(row.timestamp).toLocaleString('en')}
-                        </time>
+                        <time dateTime={row.at}>{formatDateTime(row.timestamp)}</time>
                       </th>
                       {series.map((key) => (
                         <td key={key} className="p-2">

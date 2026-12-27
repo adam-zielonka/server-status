@@ -1,4 +1,4 @@
-import { TelemetryCard } from '@/components/telemetry-card'
+import { AwaitingCollector, TelemetryCard } from '@/components/telemetry-card'
 import { Fragment, useState } from 'react'
 import { ChevronDown, ChevronRight, Search } from 'lucide-react'
 import { EmptyState } from '@/components/data-card'
@@ -29,7 +29,8 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
         ? (b.cpu_percent || 0) - (a.cpu_percent || 0) || a.pid - b.pid
         : b.rss_bytes - a.rss_bytes || a.pid - b.pid,
     )
-  const byPid = new Map(snapshot?.processes.items.map((process) => [process.pid, process]))
+  const processes = snapshot?.processes
+  const byPid = new Map(processes?.items.map((process) => [process.pid, process]))
   const members = (row: ProcessInfo) =>
     ranked(
       (row.member_pids || [])
@@ -48,7 +49,7 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
       return next
     })
   const grouped = view === 'instances'
-  const source = ranked(grouped ? snapshot?.processes.groups : snapshot?.processes.items)
+  const source = ranked(grouped ? processes?.groups : processes?.items)
   const rows = source.filter((row) => matches(row) || (grouped && members(row).some(matches)))
   const pageSize = 50
   const lastPage = Math.max(0, Math.ceil(rows.length / pageSize) - 1)
@@ -79,9 +80,11 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
     >
       {!snapshot ? (
         <EmptyState
-          title="Process monitoring is not enabled"
-          description="Configure the optional operations collector to inspect CPU and resident memory usage."
+          title="Process monitoring needs the collector"
+          description="Install the collector to inspect CPU and resident memory usage."
         />
+      ) : !processes ? (
+        <AwaitingCollector />
       ) : (
         <>
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -111,9 +114,9 @@ export function ProcessesPage({ snapshot }: { snapshot?: TelemetrySnapshot }) {
               />
             </div>
             <p className="text-[10px] text-muted-foreground">
-              {snapshot.processes.sample_seconds == null
+              {processes.sample_seconds == null
                 ? 'Waiting for a second CPU sample'
-                : `CPU averaged over the last ${formatDuration(snapshot.processes.sample_seconds)}`}{' '}
+                : `CPU averaged over the last ${formatDuration(processes.sample_seconds)}`}{' '}
               · {rows.length} / {source.length} {grouped ? 'groups' : 'processes'}
             </p>
           </div>

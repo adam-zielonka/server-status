@@ -3,6 +3,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
 import { demoEndpoint, demoTelemetry } from '@/lib/demo'
+import { forgetPreferencesCache } from '@/lib/preferences'
 import type { Endpoint, TelemetrySnapshot } from '@/types'
 
 vi.mock('@/features/dashboard/resource-history', () => ({
@@ -30,6 +31,7 @@ function navigation() {
 }
 
 beforeEach(() => {
+  forgetPreferencesCache()
   failures.clear()
   authExpired = false
   monitoringEnabled = true
@@ -51,7 +53,7 @@ beforeEach(() => {
         updateSnapshot(telemetry)
         // The server reports the newest recorded sample as the current one.
         telemetry.resources = telemetry.history.at(-1) ?? {
-          ...telemetry.resources,
+          ...telemetry.resources!,
           cpu_percent: null,
           memory_percent: null,
           disk_percent: null,
@@ -75,6 +77,15 @@ beforeEach(() => {
         return new Response(
           JSON.stringify({ data: monitoringEnabled ? telemetry : { enabled: false } }),
         )
+      }
+      if (endpoint === 'settings') {
+        const settings = demoEndpoint('settings')
+        // A server without the collector keeps no settings of its own.
+        if (!monitoringEnabled) {
+          settings.collector.enabled = false
+          settings.editable = false
+        }
+        return new Response(JSON.stringify({ data: settings }))
       }
       return new Response(JSON.stringify({ data: demoEndpoint(endpoint as Endpoint) }))
     }),
@@ -125,9 +136,7 @@ describe('dashboard features', () => {
       snapshot.services = []
     }
     const { unmount } = render(<App />)
-    expect(
-      await screen.findByText('No system services configured for monitoring'),
-    ).toBeInTheDocument()
+    expect(await screen.findByText('No services chosen for monitoring')).toBeInTheDocument()
     expect(screen.queryByText('All monitored services are active')).not.toBeInTheDocument()
     unmount()
     updateSnapshot = (snapshot) => {
@@ -144,7 +153,7 @@ describe('dashboard features', () => {
     signedIn()
     failures.add('memory')
     render(<App />)
-    await waitFor(() => expect(screen.getByText('Needs attention')).toBeInTheDocument(), {
+    await waitFor(() => expect(screen.getAllByText('Needs attention')).not.toHaveLength(0), {
       timeout: 4000,
     })
     expect(screen.queryByText('All systems operational')).not.toBeInTheDocument()
@@ -182,15 +191,17 @@ describe('dashboard features', () => {
     )
     expect(document.title).toBe('Storage · Server Status')
     await user.click(screen.getByRole('link', { name: 'Skip to content' }))
-    await waitFor(() => expect(window.location.hash).toBe('#main-content'))
+    // The page keeps its address, so a reload returns to it.
+    expect(document.getElementById('main-content')).toHaveFocus()
+    expect(window.location.hash).toBe('#storage')
     expect(screen.getByRole('heading', { name: 'Storage', level: 1 })).toBeInTheDocument()
   })
   it('prioritizes issues, expands the list and opens the related diagnostic view', async () => {
     updateSnapshot = (snapshot) => {
-      snapshot.services.forEach((service) => {
+      snapshot.services!.forEach((service) => {
         service.state = 'failed'
       })
-      snapshot.jobs[0].status = 'failure'
+      snapshot.jobs![0].status = 'failure'
     }
     const user = userEvent.setup()
     signedIn()
@@ -270,7 +281,7 @@ describe('dashboard features', () => {
   })
   it('filters tasks by search and health, including stopped schedulers', async () => {
     updateSnapshot = (snapshot) => {
-      snapshot.jobs[0].timer_state = 'inactive'
+      snapshot.jobs![0].timer_state = 'inactive'
     }
     const user = userEvent.setup()
     signedIn()
@@ -291,7 +302,7 @@ describe('dashboard features', () => {
     window.history.replaceState(null, '', '#processes')
     render(<App />)
     await screen.findByRole('button', { name: 'Retry Processes' }, { timeout: 4000 })
-    expect(screen.queryByText('Process monitoring is not enabled')).not.toBeInTheDocument()
+    expect(screen.queryByText('Process monitoring needs the collector')).not.toBeInTheDocument()
     expect(
       screen
         .getAllByRole('alert')
@@ -352,14 +363,39 @@ describe('dashboard features', () => {
     signedIn()
     render(<App />)
     const issues = await screen.findByRole('region', { name: 'Monitoring issues' })
-    await user.click(within(issues).getByRole('link', { name: /Panel settings were rejected/ }))
-    expect(screen.getByRole('heading', { name: 'Settings', level: 1 })).toHaveFocus()
-    expect(await screen.findByText('Using the configuration file')).toBeInTheDocument()
+    await user.click(within(issues).getByRole('link', { name: /Saved settings were rejected/ }))
+    expect(screen.getByRole('heading', { name: 'Modules', level: 1 })).toHaveFocus()
     expect(window.location.hash).toBe('#settings')
-    expect(document.title).toBe('Settings · Server Status')
-    await user.click(navigation().getByRole('link', { name: 'Overview' }))
-    await user.click(navigation().getByRole('link', { name: /Settings/ }))
-    expect(await screen.findByRole('heading', { name: 'Listening ports' })).toBeInTheDocument()
+    expect(document.title).toBe('Modules · Settings · Server Status')
+    // The settings have their own navigation, with a way back.
+    const sections = within(screen.getByRole('navigation', { name: 'Settings sections' }))
+    await user.click(sections.getByRole('link', { name: 'Services & ports' }))
+    expect(await screen.findByRole('heading', { name: 'Ports', level: 2 })).toBeInTheDocument()
+    expect(window.location.hash).toBe('#settings/services')
+    await user.click(screen.getByRole('link', { name: 'Back to dashboard' }))
+    expect(screen.getByRole('heading', { name: 'Server overview' })).toBeInTheDocument()
+    await user.click(screen.getByRole('link', { name: 'Settings' }))
+    expect(screen.getByRole('heading', { name: 'Modules', level: 1 })).toBeInTheDocument()
+  })
+  it('shows only the issues of the page being viewed outside the overview', async () => {
+    updateSnapshot = (snapshot) => {
+      snapshot.services![0].state = 'failed'
+      snapshot.jobs![0].status = 'failure'
+    }
+    const user = userEvent.setup()
+    signedIn()
+    render(<App />)
+    const all = await screen.findByRole('region', { name: 'Monitoring issues' })
+    expect(within(all).getAllByRole('listitem')).toHaveLength(4)
+    expect(navigation().getAllByLabelText('1 issue')).toHaveLength(2)
+    expect(navigation().getByLabelText('2 issues')).toBeInTheDocument()
+    await user.click(navigation().getByRole('link', { name: /Tasks & backups/ }))
+    const own = screen.getByRole('region', { name: 'Monitoring issues' })
+    expect(within(own).getAllByRole('listitem')).toHaveLength(1)
+    expect(within(own).getByText('Scheduled maintenance: failure')).toBeInTheDocument()
+    expect(within(own).queryByRole('link')).not.toBeInTheDocument()
+    await user.click(navigation().getByRole('link', { name: 'System' }))
+    expect(screen.queryByRole('region', { name: 'Monitoring issues' })).not.toBeInTheDocument()
   })
   it('filters processes and switches between CPU and memory sorting', async () => {
     const user = userEvent.setup()
@@ -391,11 +427,32 @@ describe('dashboard features', () => {
     signedIn()
     monitoringEnabled = false
     render(<App />)
-    expect(await screen.findByText('Basic monitoring')).toBeInTheDocument()
-    await user.click(navigation().getByRole('link', { name: 'Processes' }))
-    expect(await screen.findByText('Process monitoring is not enabled')).toBeInTheDocument()
+    expect(await screen.findAllByText('Basic monitoring')).not.toHaveLength(0)
+    // Only what the API itself serves is offered.
+    expect(
+      navigation()
+        .getAllByRole('link')
+        .map((link) => link.textContent),
+    ).toEqual(['Overview', 'Services', 'Storage', 'Network', 'System', 'Settings'])
+    expect(await screen.findByRole('group', { name: 'Memory usage' })).toHaveTextContent('37.5%')
+    expect(screen.getByRole('group', { name: 'CPU usage' })).toHaveTextContent(
+      'Needs the collector',
+    )
+    expect(screen.queryByRole('group', { name: 'Services running' })).not.toBeInTheDocument()
     await user.click(navigation().getByRole('link', { name: 'System' }))
     expect(await screen.findByText('Ubuntu 24.04')).toBeInTheDocument()
+    await user.click(navigation().getByRole('link', { name: 'Services' }))
+    expect(await screen.findByText('Port availability')).toBeInTheDocument()
+    expect(screen.queryByText('System services')).not.toBeInTheDocument()
+  })
+  it('explains a link to a page that this server cannot show', async () => {
+    signedIn()
+    monitoringEnabled = false
+    window.history.replaceState(null, '', '#processes')
+    render(<App />)
+    expect(await screen.findByText('Processes is turned off')).toBeInTheDocument()
+    expect(screen.getByText(/needs the collector, which is not installed/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Open module settings' })).not.toBeInTheDocument()
   })
   it('shows telemetry failures without hiding basic information', async () => {
     signedIn()
@@ -414,7 +471,7 @@ describe('dashboard features', () => {
     )
     expect(screen.getByText('System at a glance')).toBeInTheDocument()
     expect(screen.getByText('Ubuntu 24.04')).toBeInTheDocument()
-    expect(screen.getByText('Needs attention')).toBeInTheDocument()
+    expect(screen.getAllByText('Needs attention')).not.toHaveLength(0)
   })
   it('clears dashboard data when a refresh reports an expired session', async () => {
     const user = userEvent.setup()
@@ -434,7 +491,9 @@ describe('dashboard features', () => {
     render(<App />)
     await user.click(await screen.findByRole('button', { name: 'Use dark theme' }))
     expect(document.documentElement).toHaveClass('dark')
-    expect(localStorage.getItem('server-status.theme')).toBe('dark')
+    expect(localStorage.getItem('server-status.preferences')).toBe('{"theme":"dark"}')
+    await user.click(screen.getByRole('button', { name: 'Use light theme' }))
+    expect(document.documentElement).not.toHaveClass('dark')
     expect(localStorage.getItem('server-status.session')).toContain('test-session')
   })
 })

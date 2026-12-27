@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"status/collector"
 	"status/config"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -36,7 +37,7 @@ Commands:
   serve         Serve the embedded dashboard and authenticated API
   collect         Collect one Linux telemetry snapshot (no HTTP listener)
   config check    Validate the configuration file without starting work
-  config migrate  Convert 5.x configuration files to the current format
+  config migrate  Convert 5.x or 6.x configuration files to the current format
   version         Print the application and Go versions
   help            Show this help
 
@@ -99,12 +100,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		// Panel settings are reported, not fatal: the collector falls back to
+		// Saved settings are reported, not fatal: the collector falls back to
 		// the file's monitoring section when they are rejected.
 		if effective := settings.EffectiveMonitoring(); effective.Error != "" {
 			fmt.Fprintln(stdout, "Note:", effective.Error+"; the file's monitoring section is in use.")
-		} else if effective.Source == "panel" {
-			fmt.Fprintln(stdout, "Note: monitoring settings saved in the panel replace the file's monitoring section.")
+		} else if count := len(effective.Overrides); count > 0 {
+			fmt.Fprintf(stdout, "Note: %d settings changed on the dashboard override this file: %s.\n", count, strings.Join(effective.Overrides, ", "))
 		}
 		_, err = fmt.Fprintln(stdout, "Configuration is valid.")
 		return err
@@ -195,13 +196,13 @@ func serveResult(err error) error {
 func migrate(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("config migrate", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	api := flags.String("config", "", "5.x API configuration path (required)")
+	api := flags.String("config", "", "6.x configuration or 5.x API configuration path (required)")
 	collectorPath := flags.String("collector", "", "5.x collector configuration path (optional)")
 	if err := parseFlags(flags, args); err != nil {
 		return helpResult(err)
 	}
 	if *api == "" {
-		return fmt.Errorf("config migrate requires --config with the 5.x API configuration")
+		return fmt.Errorf("config migrate requires --config with the configuration to convert")
 	}
 	converted, notes, err := config.Migrate(*api, *collectorPath)
 	if err != nil {
