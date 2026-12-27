@@ -15,7 +15,7 @@ and never repeat a value, because the file holds credentials.
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "server":     { "listen": "127.0.0.1:4000", "secret": "…", "users": [ … ] },
   "collector":  { "data_dir": "/var/lib/server-status" },
   "monitoring": { … }
@@ -28,25 +28,45 @@ and never repeat a value, because the file holds credentials.
 | --- | --- | --- |
 | `server` | listener, sign-in users, signing secret | root, in the file |
 | `collector` | data directory, sampling cadence, **programs the collector may run** | root, in the file |
-| `monitoring` | what is observed: ports, services, directories, tasks, … | root in the file, **or the dashboard's Settings page** |
+| `monitoring` | what is observed and reported: modules, alerts, ports, services, directories, tasks, … | root in the file, **or the dashboard's settings** |
 
 The collector usually runs as root while the dashboard is reachable by anyone
-who can sign in. The Settings page therefore edits `monitoring` only, and
-nothing in `monitoring` can name a program: software checks refer to an entry
-of `collector.commands` by name. A stolen dashboard password can change what is
+who can sign in. The dashboard therefore changes `monitoring` only, and nothing
+in `monitoring` can name a program: software checks refer to an entry of
+`collector.commands` by name. A stolen dashboard password can change what is
 measured; it cannot make the collector execute something new, change the
 listener, or read or replace credentials.
 
-Settings saved in the dashboard are stored in `<data_dir>/panel/monitoring.json`
-and **replace the file's whole `monitoring` section** (they are not merged).
-"Restore file configuration" in the dashboard deletes that file. The collector
-treats it as untrusted input: it is size-bounded, never followed through a
-symbolic link, strictly parsed and fully validated on every run. If it is
-rejected, the file's `monitoring` section is used and the dashboard shows a
-warning. `config check` reports which of the two is in force.
+### Settings changed on the dashboard
 
-Port checks pick up saved settings immediately; the collector uses them on its
+The file's `monitoring` section holds the **defaults**. Each setting changed on
+the dashboard is saved on its own, in `<data_dir>/panel/settings.json`, and
+only while it differs from the file:
+
+```json
+{ "version": 3, "overrides": { "modules.software": false, "alerts.disk_percent": 70 } }
+```
+
+A setting is one value addressed by its path below `monitoring`: a switch, a
+number or one whole list (`services`, `ports.services`, `software.tools`, …).
+Settings that were not changed keep following the file, so editing the file
+still takes effect for them. "Reset to default" on a setting removes its entry;
+"Restore defaults" removes all of them. A change takes effect as soon as it is
+made: there is no separate save step.
+
+The collector treats the saved settings as untrusted input: the file is
+size-bounded, never followed through a symbolic link, strictly parsed, limited
+to known settings and validated together with the file's section on every run.
+If it is rejected, the file's `monitoring` section is used and the dashboard
+shows a warning. `config check` reports which settings are overridden.
+
+The service applies a change to the next request; the collector uses it on its
 next run. Changes to `server` or `collector` need a service restart.
+
+Some settings belong to a browser rather than to the server: theme, accent
+color, time format, start page, refresh interval, modules hidden on one device
+and the sections of the Overview. They are kept in that browser's local storage
+and are never sent to the server.
 
 ## `server`
 
@@ -63,7 +83,7 @@ Changing a password or the secret invalidates the affected sessions.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `data_dir` | empty | Absolute directory for collector output. Empty means the collector is not installed: the dashboard then shows host metrics and port checks only, and Settings is read-only. |
+| `data_dir` | empty | Absolute directory for collector output. Empty means the collector is not installed: the dashboard then shows host metrics and port checks only, and server settings are read-only. |
 | `sample_interval_seconds` | 60 | The cadence of `server-status-collector.timer` (10–3600). Only used to judge whether data is stale; change it together with `OnUnitActiveSec`. |
 | `commands` | built-ins | Name → trusted absolute executable. Overrides a built-in or registers a program for a software check. |
 | `github_config_dir` | empty | Private GitHub CLI configuration directory. Empty keeps the invoking account's `gh` defaults. |
@@ -82,7 +102,8 @@ Files in `data_dir` have fixed names:
 | `history.ndjson` | 0640 | one resource sample per line, about 24 hours |
 | `state.json` | 0600 | counters from the previous run |
 | `collector.lock` | 0600 | prevents concurrent runs |
-| `panel/monitoring.json` | 0600, owned by the service user | settings saved in the dashboard |
+| `panel/settings.json` | 0600, owned by the service user | settings changed on the dashboard |
+| `panel/monitoring.json` | 0600 | settings saved by 6.x; read until the first change made in 7.0, never modified |
 
 ## `monitoring`
 
@@ -96,7 +117,8 @@ within their list, because retained observations are matched by name.
 | `intervals.remote_seconds` | GitHub workflow and database check cadence, default 300 (60–86400). |
 | `intervals.software_seconds` | Software check cadence, default 21600 (3600–604800). |
 | `cpu_capacity_cores` | Optional calibration when a host CPU limit is hidden from the container. |
-| `tailscale` | `true` reads local Tailscale state and Serve routes. |
+| `modules.<id>` | Turns one part of the dashboard on or off; see [modules](#modules). |
+| `alerts.*` | When a reading becomes an issue; see [alerts](#alerts). |
 | `services[]` | Long-running systemd units: `{ "name", "unit", "user"? }`. `user` selects that account's user manager. |
 | `directories[]` | `{ "name", "path" }`, measured with `du -sx`. |
 | `tasks[]` | Scheduled work. `kind: "systemd"` with `unit`, optional `user` and `timer`; or `kind: "github"` with `repository` (`owner/repo`) and `workflow`. Optional `category` (default `maintenance`; `backup` groups backups) and `max_age_seconds` (default 86400) after which a task without a success is overdue. |
@@ -110,13 +132,67 @@ within their list, because retained observations are matched by name.
 Limits: 64 entries per list (24 software tools, 32 port-check hosts). Semantics
 of each measurement are in the [collector guide](collector.md).
 
-## Converting 5.x files
+### Modules
+
+A module is one part of the dashboard. Turning it off in `monitoring.modules`
+(or under Settings → Modules, "Off for everyone") stops the work behind it: the
+collector skips the measurement, the API answers 404 for its endpoints and
+every dashboard hides its pages, cards and issues. Lists configured for a
+module are kept and apply again when it is turned back on. "Hidden on this
+device" only hides a module in one browser; the server keeps monitoring it.
+
+| Module | Shows | Default |
+| --- | --- | --- |
+| `resources` | CPU, memory and disk tiles, resource history | on |
+| `services` | systemd units from `services[]` | on |
+| `ports` | TCP checks from `ports` (`/api/services`) | on |
+| `processes` | top processes and groups | on |
+| `filesystems` | mounted filesystems (`/api/file-system`) | on |
+| `directories` | directory sizes and growth | on |
+| `databases` | database capacity | on |
+| `backup_stores` | backup storage measurements | on |
+| `network` | network interfaces (`/api/net`) | on |
+| `tailscale` | local Tailscale state and Serve routes | **off** |
+| `tunnels` | Cloudflare Tunnel connectors | on |
+| `system` | host, load average and container allocation | on |
+| `tasks` | scheduled tasks and backups | on |
+| `software` | software update checks | on |
+
+Only the modules to change need to be listed:
+`"modules": { "tailscale": true, "software": false }`. `/api/memory`,
+`/api/file-system` and `/api/history` serve more than one module and stay
+available while any of them is on.
+
+### Alerts
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `alerts.cpu_percent` | 85 | CPU utilization reported as an issue (1–100). |
+| `alerts.memory_percent` | 90 | Memory utilization reported as an issue (1–100). |
+| `alerts.disk_percent` | 85 | Root filesystem use reported as an issue (1–100). |
+| `alerts.software_updates` | `true` | Report available software updates as an issue. |
+| `alerts.tailscale_key_days` | 14 | Days before the Tailscale node key expires when it is reported (0–365; 0 reports only an expired key). |
+
+Alerts decide what the dashboard lists as an issue; they do not send
+notifications.
+
+## Earlier formats
+
+Version 2 files (6.x) are read as they are; their `monitoring.tailscale`
+switch is the `tailscale` module. Converting is optional:
+
+```sh
+server-status config migrate --config /etc/server-status/config.json > /etc/server-status/config.v3.json
+```
+
+The two 5.x files are converted with the same command and `--collector`:
 
 ```sh
 server-status config migrate \
   --config /etc/server-status/config.json \
-  --collector /etc/server-status/collector.json > /etc/server-status/config.v2.json
+  --collector /etc/server-status/collector.json > /etc/server-status/config.v3.json
 ```
 
 The converted document goes to standard output and follow-up notes to standard
-error. See the [6.0 migration guide](migration-6.0.md).
+error. See the [7.0](migration-7.0.md) and [6.0](migration-6.0.md) migration
+guides.

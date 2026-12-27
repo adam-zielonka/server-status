@@ -522,7 +522,12 @@ func numericFields(path string) map[string]int64 {
 	}
 	return result
 }
-func (s sampler) container(ctx context.Context, ticks float64) (row, error) {
+
+const undetectedVirtualization = "none or undetected"
+
+// container reads the visible allocation. virt is the virtualization detected
+// earlier in this boot; when empty it is detected now.
+func (s sampler) container(ctx context.Context, ticks float64, virt string) (row, error) {
 	root := "/sys/fs/cgroup"
 	body, _ := os.ReadFile(filepath.Join(root, "cpuset.cpus.effective"))
 	cpuset := strings.TrimSpace(string(body))
@@ -571,9 +576,11 @@ func (s sampler) container(ctx context.Context, ticks float64) (row, error) {
 	if err != nil {
 		return nil, err
 	}
-	virt := "none or undetected"
-	if body, err := s.query(ctx, []string{s.command("systemd-detect-virt")}, 3*time.Second, nil); err == nil {
-		virt = strings.TrimSpace(string(body))
+	if virt == "" {
+		virt = undetectedVirtualization
+		if body, err := s.query(ctx, []string{s.command("systemd-detect-virt")}, 3*time.Second, nil); err == nil {
+			virt = strings.TrimSpace(string(body))
+		}
 	}
 	return row{"virtualization": virt, "cpu_count": cpus, "cpuset": cpuset, "cpu_quota_cores": quota, "effective_cpu_cores": effective, "memory_limit_bytes": optionalInt(filepath.Join(root, "memory.max")), "visible_memory_bytes": visible, "memory_current_bytes": current, "memory_working_set_bytes": working, "container_uptime_seconds": max(0, int(boot-float64(init.Start)/ticks)), "host_uptime_seconds": int(boot), "limit_scope": "Visible cgroup subtree; limits imposed by ancestors may be hidden"}, nil
 }

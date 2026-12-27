@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { AuthProvider, useAuth } from '@/features/auth/auth-context'
 import { LoginPage } from '@/features/auth/login-page'
+import { useAppearance } from '@/hooks/use-preferences'
 
 const Dashboard = lazy(() =>
   import('@/features/dashboard/dashboard').then(({ Dashboard }) => ({ default: Dashboard })),
@@ -50,6 +51,7 @@ function Connecting() {
 }
 
 function AuthGate() {
+  useAppearance()
   const { session, checking, validationError, retry, signOut } = useAuth()
   if (checking) return <Connecting />
   if (validationError && session)

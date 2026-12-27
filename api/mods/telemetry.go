@@ -138,7 +138,7 @@ func (s *Snapshots) Telemetry(w http.ResponseWriter, r *http.Request) {
 			CollectedAt   string `json:"collected_at"`
 			Enabled       bool   `json:"enabled"`
 		}
-		if json.Unmarshal(body, &envelope) != nil || envelope.SchemaVersion != 2 || !envelope.Enabled || envelope.CollectedAt == "" {
+		if json.Unmarshal(body, &envelope) != nil || envelope.SchemaVersion != 3 || !envelope.Enabled || envelope.CollectedAt == "" {
 			return nil, errors.New("monitoring snapshot has an unsupported format")
 		}
 		return bytes.TrimSpace(body), nil

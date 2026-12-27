@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ExternalLink, PackageCheck } from 'lucide-react'
-import { TelemetryCard } from '@/components/telemetry-card'
+import { AwaitingCollector, TelemetryCard } from '@/components/telemetry-card'
 import { EmptyState } from '@/components/data-card'
 import { StatusBadge } from '@/components/status-badge'
 import { Input } from '@/components/ui/input'
@@ -53,11 +53,13 @@ export function SoftwarePage({ snapshot, now }: { snapshot?: TelemetrySnapshot; 
       description="Available releases for configured tools and installed APT packages."
       action={<PackageCheck className="size-4 text-muted-foreground" />}
     >
-      {!software ? (
+      {!snapshot ? (
         <EmptyState
-          title="Software monitoring is not configured"
-          description="Enable APT updates or add tools in Settings."
+          title="Software updates need the collector"
+          description="Install the collector to compare installed versions with their releases."
         />
+      ) : !software ? (
+        <AwaitingCollector />
       ) : (
         <>
           <div className="mb-5 flex flex-wrap items-center gap-3">
@@ -191,8 +193,12 @@ export function SoftwarePage({ snapshot, now }: { snapshot?: TelemetrySnapshot; 
             </Table>
           ) : (
             <EmptyState
-              title="No matching software"
-              description="Try another filter or configure tools to monitor."
+              title={rows.length ? 'No matching software' : 'Nothing to compare yet'}
+              description={
+                rows.length
+                  ? 'Try another filter.'
+                  : 'Turn on APT updates or add tools in Settings → Software.'
+              }
             />
           )}
         </>

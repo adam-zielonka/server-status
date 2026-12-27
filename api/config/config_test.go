@@ -37,7 +37,32 @@ func TestLoadDefaultsAndValidation(t *testing.T) {
 	if m.Intervals != (Intervals{900, 300, 21600}) || m.Services == nil || m.Ports.Hosts == nil || m.Software.Tools == nil || m.Software.Enabled() {
 		t.Fatalf("unexpected monitoring defaults: %+v", m)
 	}
+	// Every module is on until it is turned off, except Tailscale.
+	if len(m.Modules) != len(ModuleIDs) || !m.Modules.On(ModuleServices) || m.Modules.On(ModuleTailscale) || !m.Modules.On(ModuleTailscale, ModuleTasks) ||
+		m.Alerts != (Alerts{85, 90, 85, true, 14}) || cfg.Version != Version {
+		t.Fatalf("unexpected module or alert defaults: %+v %+v", m.Modules, m.Alerts)
+	}
+	// Version 3 is the current format; version 2 files from 6.x load unchanged.
+	current := strings.Replace(validConfig, `"version":2`, `"version":3`, 1)
+	for body, tailscale := range map[string]bool{
+		with(`"monitoring":{"tailscale":true}`):  true,
+		with(`"monitoring":{"tailscale":false}`): false,
+		strings.TrimSuffix(current, "}") + `,"monitoring":{"modules":{"tailscale":true,"software":false},"alerts":{"disk_percent":70}}}`: true,
+	} {
+		cfg, err := Load(writeConfig(t, body))
+		if err != nil || cfg.Monitoring.Modules.On(ModuleTailscale) != tailscale || cfg.Monitoring.Tailscale != nil || !cfg.Monitoring.Modules.On(ModuleServices) {
+			t.Fatalf("modules not read from %s: %v", body, err)
+		}
+		if strings.Contains(body, "alerts") && (cfg.Monitoring.Alerts.DiskPercent != 70 || cfg.Monitoring.Alerts.CPUPercent != 85 || !cfg.Monitoring.Alerts.SoftwareUpdates || cfg.Monitoring.Modules.On(ModuleSoftware)) {
+			t.Fatalf("partial sections must keep the other defaults: %+v", cfg.Monitoring)
+		}
+	}
 	for _, body := range []string{
+		strings.Replace(validConfig, `"version":2`, `"version":4`, 1),
+		strings.TrimSuffix(current, "}") + `,"monitoring":{"tailscale":true}}`,
+		with(`"monitoring":{"modules":{"unknown":true}}`),
+		with(`"monitoring":{"alerts":{"cpu_percent":0}}`),
+		with(`"monitoring":{"alerts":{"tailscale_key_days":-1}}`),
 		"null", "[]", "invalid JSON", "{}",
 		strings.Replace(validConfig, `"version":2`, `"version":1`, 1),
 		strings.Replace(validConfig, `[::1]:4000`, `[::1]:0`, 1),
@@ -143,23 +168,27 @@ func TestCredentials(t *testing.T) {
 	}
 }
 
-// monitoringProblems validates one monitoring document against the default
+// monitoringProblems validates one monitoring section against the default
 // command registry plus an operator-registered "node".
 func monitoringProblems(t *testing.T, body string) []string {
 	t.Helper()
-	m, err := ParseMonitoring([]byte(`{"monitoring":` + body + `}`))
-	if err != nil {
+	var decoded struct {
+		Monitoring Monitoring `json:"monitoring"`
+	}
+	decoded.Monitoring = DefaultMonitoring()
+	if err := decodeStrict([]byte(`{"monitoring":`+body+`}`), &decoded); err != nil {
 		return []string{err.Error()}
 	}
-	m.normalize()
-	return ValidateMonitoring(&m, Collector{Commands: map[string]string{"node": "/usr/bin/node"}}.CommandRegistry())
+	decoded.Monitoring.normalize()
+	return ValidateMonitoring(&decoded.Monitoring, Collector{Commands: map[string]string{"node": "/usr/bin/node"}}.CommandRegistry())
 }
 
 func TestMonitoringValidation(t *testing.T) {
 	valid := `{
 		"ports":{"hosts":["127.0.0.1","example.test"],"services":[{"name":"SSH","port":22}]},
 		"intervals":{"directories_seconds":600,"remote_seconds":120,"software_seconds":3600},
-		"cpu_capacity_cores":0.5,"tailscale":true,
+		"cpu_capacity_cores":0.5,"modules":{"tailscale":true,"processes":false},
+		"alerts":{"cpu_percent":70,"memory_percent":100,"disk_percent":1,"software_updates":false,"tailscale_key_days":0},
 		"services":[{"name":"SSH","unit":"ssh.service"},{"name":"User","unit":"ssh.service","user":"example"}],
 		"directories":[{"name":"Logs","path":"/var/log"}],
 		"tasks":[{"name":"Backup","kind":"systemd","unit":"backup.service","timer":"backup.timer","category":"backup","max_age_seconds":7200},
@@ -184,6 +213,9 @@ func TestMonitoringValidation(t *testing.T) {
 		"monitoring.intervals.directories_seconds":     `{"intervals":{"directories_seconds":5}}`,
 		"monitoring.intervals.software_seconds":        `{"intervals":{"software_seconds":60}}`,
 		"monitoring.cpu_capacity_cores":                `{"cpu_capacity_cores":0}`,
+		"monitoring.modules":                           `{"modules":{"everything":true}}`,
+		"monitoring.alerts.memory_percent":             `{"alerts":{"memory_percent":101}}`,
+		"monitoring.alerts.tailscale_key_days":         `{"alerts":{"tailscale_key_days":366}}`,
 		"monitoring.services[0].unit":                  `{"services":[{"unit":"--help.service"}]}`,
 		"monitoring.services[0].user":                  `{"services":[{"unit":"ssh.service","user":"-u"}]}`,
 		"monitoring.services[1].unit":                  `{"services":[{"unit":"ssh.service"},{"unit":"ssh.service"}]}`,
@@ -225,13 +257,29 @@ func TestSoftwareToolsUseOnlyRegisteredCommands(t *testing.T) {
 		}
 	}
 	for _, body := range []string{
-		`{"monitoring":{},"server":{"secret":"replaced"}}`,
-		`{"monitoring":{},"collector":{"commands":{"node":"/bin/sh"}}}`,
-		`{"collector":{"commands":{"node":"/bin/sh"}}}`,
-		`{}`, `null`, `[]`,
+		`{"set":{"services":[]},"server":{"secret":"replaced"}}`,
+		`{"set":{"collector.commands":{"node":"/bin/sh"}}}`,
+		`{"set":{"server.secret":"replaced"}}`,
+		`{"set":{"monitoring":{}}}`,
+		`{"set":{"software":{"tools":[]}}}`,
+		`{"set":{"modules":{"tailscale":true}}}`,
+		`{"set":{"modules.unknown":true}}`,
+		`{"set":{"tailscale":true}}`,
+		`{"set":{"services":null}}`,
+		`{"reset":["collector.commands"]}`,
+		`{"reset":["*"]}`,
+		`{"set":{}}`, `{}`, `null`, `[]`,
 	} {
-		if _, err := ParseMonitoring([]byte(body)); err == nil {
-			t.Errorf("settings request reached a privileged section: %s", body)
+		if _, err := ParsePatch([]byte(body)); err == nil {
+			t.Errorf("settings request reached something that is not a setting: %s", body)
+		}
+	}
+	for _, body := range []string{
+		`{"set":{"modules.tailscale":true,"cpu_capacity_cores":null,"software.tools":[]}}`,
+		`{"reset":["services","alerts.cpu_percent"]}`,
+	} {
+		if _, err := ParsePatch([]byte(body)); err != nil {
+			t.Errorf("valid settings request rejected: %s: %v", body, err)
 		}
 	}
 }
@@ -255,106 +303,243 @@ func mustJSON(t *testing.T, value any) []byte {
 	return body
 }
 
-func TestPanelSettingsReplaceMonitoringOnly(t *testing.T) {
+func patch(t *testing.T, body string) Patch {
+	t.Helper()
+	parsed, err := ParsePatch([]byte(body))
+	if err != nil {
+		t.Fatalf("%s: %v", body, err)
+	}
+	return parsed
+}
+
+func savedFile(t *testing.T, cfg *Config) string {
+	t.Helper()
+	body, err := os.ReadFile(cfg.Collector.PanelFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func TestSettingsOverrideSingleValues(t *testing.T) {
 	cfg := panelConfig(t)
 	store := NewStore(cfg)
-	if !store.Editable() || store.Effective().Source != "file" || store.Effective().Monitoring.Services[0].Name != "File" {
+	initial := store.Effective()
+	if !store.Editable() || len(initial.Overrides) != 0 || !initial.UpdatedAt.IsZero() || initial.Monitoring.Services[0].Name != "File" {
 		t.Fatal("unexpected initial state")
 	}
-	edited := store.Effective().Monitoring
-	edited.Services = []Unit{{Name: "Panel", Unit: "panel.service"}}
-	edited.Software.Tools = []SoftwareTool{{Name: "Node.js", Kind: "node", Command: "node"}}
-	if problems, err := store.Save(edited); err != nil || len(problems) > 0 {
-		t.Fatalf("valid settings rejected: %v %v", problems, err)
+	apply := func(body string) {
+		t.Helper()
+		if problems, err := store.Apply(patch(t, body)); err != nil || len(problems) > 0 {
+			t.Fatalf("%s rejected: %v %v", body, problems, err)
+		}
 	}
+	apply(`{"set":{"modules.processes":false,"alerts.disk_percent":70,"software.tools":[{"name":"Node.js","kind":"node","command":"node"}]}}`)
 	effective := store.Effective()
-	if effective.Source != "panel" || effective.UpdatedAt.IsZero() || effective.Monitoring.Services[0].Name != "Panel" || effective.Monitoring.Intervals.RemoteSeconds != 300 {
-		t.Fatalf("saved settings not in force: %+v", effective)
+	if strings.Join(effective.Overrides, " ") != "alerts.disk_percent modules.processes software.tools" || effective.UpdatedAt.IsZero() ||
+		effective.Monitoring.Modules.On(ModuleProcesses) || effective.Monitoring.Alerts.DiskPercent != 70 || effective.Monitoring.Software.Tools[0].Command != "node" {
+		t.Fatalf("settings not in force: %+v", effective)
+	}
+	// Everything not overridden still follows the file, and the defaults are
+	// reported so a setting can be returned to them.
+	if effective.Monitoring.Services[0].Name != "File" || !effective.Defaults.Modules.On(ModuleProcesses) || effective.Defaults.Alerts.DiskPercent != 85 || len(effective.Defaults.Software.Tools) != 0 {
+		t.Fatalf("unexpected defaults: %+v", effective.Defaults)
 	}
 	// The collector process resolves the same result from disk.
-	if fromDisk := cfg.EffectiveMonitoring(); fromDisk.Source != "panel" || fromDisk.Monitoring.Services[0].Unit != "panel.service" {
+	if fromDisk := cfg.EffectiveMonitoring(); fromDisk.Monitoring.Modules.On(ModuleProcesses) || fromDisk.Monitoring.Alerts.DiskPercent != 70 || len(fromDisk.Overrides) != 3 {
 		t.Fatal("collector does not see saved settings")
 	}
 	if info, err := os.Stat(cfg.Collector.PanelFile()); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatal("panel settings must be private")
+		t.Fatal("saved settings must be private")
 	}
 	entries, _ := os.ReadDir(filepath.Dir(cfg.Collector.PanelFile()))
 	if len(entries) != 1 {
 		t.Fatal("temporary file leaked")
 	}
-	// Invalid input reports problems and changes nothing.
-	edited.Services = []Unit{{Unit: "--help"}}
-	problems, err := store.Save(edited)
-	if err != nil || len(problems) != 1 || !strings.HasPrefix(problems[0], "monitoring.services[0].unit: ") {
-		t.Fatalf("unexpected problems: %v %v", problems, err)
+	// Only differences are stored: setting a value back to the file's value,
+	// or resetting it, removes it from the saved file.
+	apply(`{"set":{"alerts.disk_percent":85},"reset":["software.tools"]}`)
+	if file := savedFile(t, cfg); strings.Contains(file, "disk_percent") || strings.Contains(file, "software") || !strings.Contains(file, `"modules.processes": false`) {
+		t.Fatalf("unexpected saved file: %s", file)
 	}
-	if store.Effective().Monitoring.Services[0].Name != "Panel" {
+	if effective = store.Effective(); strings.Join(effective.Overrides, " ") != "modules.processes" || effective.Monitoring.Alerts.DiskPercent != 85 {
+		t.Fatalf("unexpected overrides: %v", effective.Overrides)
+	}
+	// Values are stored normalized, so an equivalent value is not a change.
+	apply(`{"set":{"services":[{"name":"File","unit":"file.service","user":""}],"intervals.remote_seconds":300}}`)
+	if effective = store.Effective(); strings.Join(effective.Overrides, " ") != "modules.processes" {
+		t.Fatalf("an equal value was stored as a change: %v", effective.Overrides)
+	}
+	// The CPU capacity can be set and returned to automatic.
+	apply(`{"set":{"cpu_capacity_cores":0.5}}`)
+	if capacity := store.Effective().Monitoring.CPUCapacityCores; capacity == nil || *capacity != 0.5 {
+		t.Fatal("CPU capacity not set")
+	}
+	apply(`{"set":{"cpu_capacity_cores":null}}`)
+	if effective = store.Effective(); effective.Monitoring.CPUCapacityCores != nil || strings.Join(effective.Overrides, " ") != "modules.processes" {
+		t.Fatalf("CPU capacity not automatic: %v", effective.Overrides)
+	}
+	// Invalid input reports problems by path and changes nothing.
+	for body, want := range map[string]string{
+		`{"set":{"services":[{"unit":"--help"}]}}`:                                                "monitoring.services[0].unit: ",
+		`{"set":{"alerts.cpu_percent":0}}`:                                                        "monitoring.alerts.cpu_percent: ",
+		`{"set":{"modules.processes":"no"}}`:                                                      "monitoring",
+		`{"set":{"software.tools":[{"name":"X","kind":"manual","command":"sh"}]}}`:                "monitoring.software.tools[0].command: ",
+		`{"set":{"software.tools":[{"name":"X","kind":"manual","command":"node","path":"/sh"}]}}`: "monitoring",
+		`{"set":{"services":{"name":"File"}}}`:                                                    "monitoring",
+	} {
+		problems, err := store.Apply(patch(t, body))
+		if err != nil || len(problems) == 0 || !strings.HasPrefix(problems[0], want) || strings.Contains(strings.Join(problems, " "), "--help") {
+			t.Fatalf("%s: unexpected problems: %v %v", body, problems, err)
+		}
+	}
+	if effective = store.Effective(); strings.Join(effective.Overrides, " ") != "modules.processes" || effective.Monitoring.Services[0].Name != "File" {
 		t.Fatal("rejected settings changed the configuration")
 	}
 	// Returned settings are copies: callers cannot mutate the store.
-	store.Effective().Monitoring.Services[0].Name = "mutated"
-	if store.Effective().Monitoring.Services[0].Name != "Panel" {
+	effective.Monitoring.Services[0].Name, effective.Monitoring.Modules[ModuleServices], effective.Overrides[0] = "mutated", false, "mutated"
+	if again := store.Effective(); again.Monitoring.Services[0].Name != "File" || !again.Monitoring.Modules.On(ModuleServices) || again.Overrides[0] != "modules.processes" {
 		t.Fatal("effective settings share memory with the store")
 	}
-	if err := store.Reset(); err != nil || store.Effective().Source != "file" || store.Effective().Monitoring.Services[0].Name != "File" {
+	if err := store.Reset(); err != nil || len(store.Effective().Overrides) != 0 || !store.Effective().Monitoring.Modules.On(ModuleProcesses) {
 		t.Fatal("reset did not restore the file's monitoring section")
+	}
+	if _, err := os.Stat(cfg.Collector.PanelFile()); !os.IsNotExist(err) {
+		t.Fatal("restoring every default must remove the saved file")
 	}
 	if err := store.Reset(); err != nil {
 		t.Fatal("reset without saved settings must succeed")
 	}
 }
 
-func TestUntrustedPanelFileCannotEscalate(t *testing.T) {
+// A file change by root is seen through the settings that were not overridden.
+func TestFileChangesShowThroughUnchangedSettings(t *testing.T) {
+	cfg := panelConfig(t)
+	store := NewStore(cfg)
+	if problems, err := store.Apply(patch(t, `{"set":{"modules.tailscale":true}}`)); err != nil || len(problems) > 0 {
+		t.Fatal(problems, err)
+	}
+	cfg.Monitoring.Services = []Unit{{Name: "Edited", Unit: "edited.service"}}
+	cfg.Monitoring.Modules[ModuleTailscale] = true
+	effective := cfg.EffectiveMonitoring()
+	if effective.Monitoring.Services[0].Name != "Edited" || !effective.Monitoring.Modules.On(ModuleTailscale) || len(effective.Overrides) != 0 {
+		t.Fatalf("file change hidden or equal override still reported: %+v", effective)
+	}
+}
+
+func TestLegacyPanelFileIsReadUntilSettingsAreSaved(t *testing.T) {
+	cfg := panelConfig(t)
+	legacy := cfg.Collector.LegacyPanelFile()
+	if err := os.MkdirAll(filepath.Dir(legacy), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// 6.x stored the whole section, including values equal to the file's.
+	original := `{"version":2,"monitoring":{"tailscale":true,"discover_tunnels":true,"services":[{"name":"File","unit":"file.service"}],"directories":[{"name":"Logs","path":"/var/log"}]}}`
+	if err := os.WriteFile(legacy, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(cfg)
+	effective := store.Effective()
+	if strings.Join(effective.Overrides, " ") != "directories discover_tunnels modules.tailscale" || !effective.Monitoring.Modules.On(ModuleTailscale) ||
+		effective.Monitoring.Directories[0].Name != "Logs" || effective.UpdatedAt.IsZero() || effective.Error != "" {
+		t.Fatalf("6.x panel settings not converted: %+v", effective)
+	}
+	// The first change writes the new file with the converted settings; the
+	// 6.x file stays as it was for a return to 6.x.
+	if problems, err := store.Apply(patch(t, `{"set":{"modules.software":false},"reset":["discover_tunnels"]}`)); err != nil || len(problems) > 0 {
+		t.Fatal(problems, err)
+	}
+	effective = store.Effective()
+	if strings.Join(effective.Overrides, " ") != "directories modules.software modules.tailscale" || effective.Monitoring.DiscoverTunnels {
+		t.Fatalf("converted settings lost on first save: %v", effective.Overrides)
+	}
+	if body, _ := os.ReadFile(legacy); string(body) != original {
+		t.Fatal("the 6.x panel file was modified")
+	}
+	// Restoring defaults must not bring the 6.x settings back.
+	if err := store.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if effective = store.Effective(); len(effective.Overrides) != 0 || effective.Monitoring.Modules.On(ModuleTailscale) || len(effective.Monitoring.Directories) != 0 {
+		t.Fatalf("6.x panel settings returned after a reset: %+v", effective.Overrides)
+	}
+	if fromDisk := cfg.EffectiveMonitoring(); len(fromDisk.Overrides) != 0 {
+		t.Fatal("the collector still applies the 6.x panel file")
+	}
+	// An invalid 6.x file is reported like any other rejected settings.
+	os.Remove(cfg.Collector.PanelFile())
+	os.WriteFile(legacy, []byte(`{"version":2,"monitoring":{"services":[{"unit":"--help.service"}]}}`), 0600)
+	if effective = cfg.EffectiveMonitoring(); effective.Error == "" || effective.Monitoring.Services[0].Name != "File" {
+		t.Fatal("invalid 6.x panel settings must fall back to the file")
+	}
+}
+
+func TestUntrustedSettingsFileCannotEscalate(t *testing.T) {
 	cfg := panelConfig(t)
 	store := NewStore(cfg)
 	path := cfg.Collector.PanelFile()
 	for name, body := range map[string]string{
-		"privileged section":  `{"version":2,"monitoring":{},"collector":{"commands":{"node":"/bin/sh"}}}`,
-		"server section":      `{"version":2,"monitoring":{},"server":{"secret":"x"}}`,
-		"unregistered tool":   `{"version":2,"monitoring":{"software":{"tools":[{"name":"X","kind":"manual","command":"sh"}]}}}`,
-		"executable path":     `{"version":2,"monitoring":{"software":{"tools":[{"name":"X","kind":"manual","command":"node","executable":"/bin/sh"}]}}}`,
-		"wrong version":       `{"version":1,"monitoring":{}}`,
+		"privileged section":  `{"version":3,"overrides":{},"collector":{"commands":{"node":"/bin/sh"}}}`,
+		"privileged setting":  `{"version":3,"overrides":{"collector.commands":{"node":"/bin/sh"}}}`,
+		"server setting":      `{"version":3,"overrides":{"server.secret":"x"}}`,
+		"whole section":       `{"version":3,"overrides":{"software":{"apt":true,"tools":[]}}}`,
+		"unregistered tool":   `{"version":3,"overrides":{"software.tools":[{"name":"X","kind":"manual","command":"sh"}]}}`,
+		"executable path":     `{"version":3,"overrides":{"software.tools":[{"name":"X","kind":"manual","command":"node","executable":"/bin/sh"}]}}`,
+		"wrong version":       `{"version":2,"overrides":{}}`,
+		"6.x shape":           `{"version":2,"monitoring":{}}`,
 		"not JSON":            `[service]`,
-		"invalid unit option": `{"version":2,"monitoring":{"services":[{"unit":"--help.service"}]}}`,
+		"invalid unit option": `{"version":3,"overrides":{"services":[{"unit":"--help.service"}]}}`,
+		"wrong value type":    `{"version":3,"overrides":{"modules.services":"off"}}`,
 	} {
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
 		for _, effective := range []Effective{cfg.EffectiveMonitoring(), store.Effective()} {
-			if effective.Source != "file" || effective.Error == "" || effective.Monitoring.Services[0].Name != "File" {
-				t.Fatalf("%s: rejected panel file must fall back to the file with an error", name)
+			if len(effective.Overrides) != 0 || effective.Error == "" || effective.Monitoring.Services[0].Name != "File" || !effective.Monitoring.Modules.On(ModuleServices) {
+				t.Fatalf("%s: rejected settings must fall back to the file with an error", name)
 			}
 		}
 	}
+	// Rejected settings are repaired by resetting the offending one.
+	os.WriteFile(path, []byte(`{"version":3,"overrides":{"modules.tasks":false,"services":[{"unit":"--help.service"}]}}`), 0600)
+	if problems, err := store.Apply(patch(t, `{"set":{"modules.network":false}}`)); err != nil || len(problems) == 0 {
+		t.Fatal("a change on top of rejected settings must report what is wrong")
+	}
+	if problems, err := store.Apply(patch(t, `{"reset":["services"]}`)); err != nil || len(problems) > 0 {
+		t.Fatal(problems, err)
+	}
+	if effective := store.Effective(); effective.Error != "" || strings.Join(effective.Overrides, " ") != "modules.tasks" {
+		t.Fatalf("settings not repaired: %+v", effective)
+	}
 	// A symbolic link is never followed, even to an otherwise valid document.
 	target := filepath.Join(t.TempDir(), "target.json")
-	if err := os.WriteFile(target, []byte(`{"version":2,"monitoring":{"services":[{"name":"Linked","unit":"linked.service"}]}}`), 0600); err != nil {
+	if err := os.WriteFile(target, []byte(`{"version":3,"overrides":{"services":[{"name":"Linked","unit":"linked.service"}]}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	os.Remove(path)
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
 	}
-	if effective := cfg.EffectiveMonitoring(); effective.Source != "file" || effective.Error == "" {
+	if effective := cfg.EffectiveMonitoring(); len(effective.Overrides) != 0 || effective.Error == "" {
 		t.Fatal("symbolic link was followed")
 	}
 	// Removing the file outside the service is noticed without a restart.
 	os.Remove(path)
-	if effective := store.Effective(); effective.Source != "file" || effective.Error != "" {
-		t.Fatal("removed panel file still reported")
+	if effective := store.Effective(); len(effective.Overrides) != 0 || effective.Error != "" {
+		t.Fatal("removed settings file still reported")
 	}
 }
 
-func TestPanelRequiresWritableDataDirectory(t *testing.T) {
+func TestSettingsRequireWritableDataDirectory(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validConfig))
 	if err != nil {
 		t.Fatal(err)
 	}
 	store := NewStore(cfg)
 	if store.Editable() {
-		t.Fatal("panel must be read-only without a data directory")
+		t.Fatal("settings must be read-only without a data directory")
 	}
-	if _, err := store.Save(store.Effective().Monitoring); err != ErrNotEditable {
+	if _, err := store.Apply(patch(t, `{"set":{"modules.tasks":false}}`)); err != ErrNotEditable {
 		t.Fatalf("unexpected save result: %v", err)
 	}
 	if store.Reset() != ErrNotEditable {
@@ -369,11 +554,14 @@ func TestConcurrentStoreAccess(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 50 {
-				m := store.Effective().Monitoring
+			for n := range 50 {
+				on := store.Modules().On(ModuleTailscale)
 				if i%2 == 0 {
-					m.Tailscale = !m.Tailscale
-					if problems, err := store.Save(m); err != nil || len(problems) > 0 {
+					body := `{"set":{"modules.tailscale":true}}`
+					if on || n%5 == 0 {
+						body = `{"reset":["modules.tailscale"]}`
+					}
+					if problems, err := store.Apply(patch(t, body)); err != nil || len(problems) > 0 {
 						t.Error("concurrent save failed")
 					}
 				}
@@ -381,6 +569,33 @@ func TestConcurrentStoreAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSettingKeysCoverTheMonitoringSection(t *testing.T) {
+	// Every leaf of the section is a setting, so nothing is unreachable from
+	// the dashboard and nothing else can be named.
+	var leaves []string
+	var walk func(prefix string, value any)
+	walk = func(prefix string, value any) {
+		object, ok := value.(tree)
+		if !ok {
+			leaves = append(leaves, prefix)
+			return
+		}
+		for key, child := range object {
+			walk(strings.TrimPrefix(prefix+"."+key, "."), child)
+		}
+	}
+	walk("", toTree(DefaultMonitoring()))
+	keys := SettingKeys()
+	if len(leaves) != len(keys) {
+		t.Fatalf("settings and section differ: %v vs %v", leaves, keys)
+	}
+	for _, leaf := range leaves {
+		if !knownSetting(leaf) {
+			t.Errorf("%s is not a setting", leaf)
+		}
+	}
 }
 
 func TestMigrateLegacyFiles(t *testing.T) {
@@ -421,12 +636,34 @@ func TestMigrateLegacyFiles(t *testing.T) {
 	if len(notes) == 0 {
 		t.Fatal("expected follow-up notes")
 	}
-	// The converted document is a loadable version-2 file.
-	if _, err := Load(writeConfig(t, string(mustJSON(t, cfg)))); err != nil {
-		t.Fatal(err)
+	if !m.Modules.On(ModuleTailscale) || !m.Modules.On(ModuleSoftware) || m.Alerts.CPUPercent != 85 {
+		t.Fatalf("modules or alerts not converted: %+v %+v", m.Modules, m.Alerts)
+	}
+	// The converted document is a loadable current-format file.
+	body := string(mustJSON(t, cfg))
+	if reloaded, err := Load(writeConfig(t, body)); err != nil || !strings.Contains(body, `"version":3`) || strings.Contains(body, `"tailscale":true,"services"`) || !reloaded.Monitoring.Modules.On(ModuleTailscale) {
+		t.Fatalf("converted file is not a version 3 file: %v", err)
 	}
 	if _, _, err := Migrate(writeConfig(t, `{"listen":{"host":"127.0.0.1","port":4000},"auth":{"secret":"s","users":[{"name":"a","pass":"sensitive-sentinel"}]},"services":[{"name":"SSH","port":"sensitive-sentinel"}]}`), ""); err == nil || strings.Contains(err.Error(), "sensitive-sentinel") {
 		t.Fatalf("unconvertible file must fail without exposing values: %v", err)
+	}
+}
+
+func TestMigrateVersion2File(t *testing.T) {
+	old := writeConfig(t, with(`"collector":{"data_dir":"/var/lib/example"},"monitoring":{"tailscale":true,"cpu_capacity_cores":1,"services":[{"name":"SSH","unit":"ssh.service"}]}`))
+	cfg, notes, err := Migrate(old, "")
+	if err != nil || len(notes) == 0 {
+		t.Fatal(err)
+	}
+	body := string(mustJSON(t, cfg))
+	reloaded, err := Load(writeConfig(t, body))
+	if err != nil || !strings.Contains(body, `"version":3`) || !reloaded.Monitoring.Modules.On(ModuleTailscale) || reloaded.Monitoring.Services[0].Unit != "ssh.service" ||
+		*reloaded.Monitoring.CPUCapacityCores != 1 || reloaded.Server.Users[0].Password != "test-only" {
+		t.Fatalf("version 2 file not converted: %v %s", err, body)
+	}
+	// A collector file belongs to the 5.x conversion only.
+	if _, _, err := Migrate(old, old); err == nil {
+		t.Fatal("a version 2 file was accepted as a 5.x pair")
 	}
 }
 

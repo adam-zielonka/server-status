@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -142,6 +143,17 @@ func (m *Monitoring) validate(p *problems, root string, registry map[string]stri
 		}
 		seen[key] = true
 	}
+
+	for id := range m.Modules {
+		if !slices.Contains(ModuleIDs, id) {
+			p.add(root+".modules", "contains an unknown module")
+			break
+		}
+	}
+	between(root+".alerts.cpu_percent", m.Alerts.CPUPercent, 1, 100)
+	between(root+".alerts.memory_percent", m.Alerts.MemoryPercent, 1, 100)
+	between(root+".alerts.disk_percent", m.Alerts.DiskPercent, 1, 100)
+	between(root+".alerts.tailscale_key_days", m.Alerts.TailscaleKeyDays, 0, 365)
 
 	limit("ports.hosts", len(m.Ports.Hosts), 32)
 	for i, host := range m.Ports.Hosts {

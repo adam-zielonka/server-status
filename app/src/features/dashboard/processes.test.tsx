@@ -7,7 +7,7 @@ import { demoTelemetry } from '@/lib/demo'
 it('shows separate browser instances, searches by child PID, and switches to individual processes', async () => {
   const user = userEvent.setup()
   const snapshot = demoTelemetry()
-  snapshot.processes.groups = [
+  snapshot.processes!.groups = [
     {
       pid: 400,
       name: 'chrome',
@@ -28,7 +28,7 @@ it('shows separate browser instances, searches by child PID, and switches to ind
       member_pids: [500],
     },
   ]
-  snapshot.processes.items = [
+  snapshot.processes!.items = [
     {
       pid: 401,
       name: 'chrome-renderer',
@@ -56,7 +56,7 @@ it('shows separate browser instances, searches by child PID, and switches to ind
 it('identifies service groups and filters by their name in individual view', async () => {
   const user = userEvent.setup()
   const snapshot = demoTelemetry()
-  snapshot.processes.groups = [
+  snapshot.processes!.groups = [
     {
       pid: 700,
       name: 'example.service',
@@ -69,7 +69,7 @@ it('identifies service groups and filters by their name in individual view', asy
       service: 'example.service',
     },
   ]
-  snapshot.processes.items = [
+  snapshot.processes!.items = [
     {
       pid: 702,
       name: 'worker',
@@ -114,8 +114,8 @@ it('lists every group, expands its full members, sorts them and updates expanded
       ppid: i ? group.pid : 1,
     })),
   )
-  snapshot.processes.groups = groups
-  snapshot.processes.items = processes
+  snapshot.processes!.groups = groups
+  snapshot.processes!.items = processes
   const { rerender } = render(<ProcessesPage snapshot={snapshot} />)
   expect(screen.getAllByRole('button', { name: /^Processes in/ })).toHaveLength(12)
   const toggle = screen.getByRole('button', { name: 'Processes in test-11.service (910)' })
@@ -150,7 +150,7 @@ it('pages large rankings while searching the entire list and resets the page aft
     rss_bytes: 121 - index,
     cpu_percent: index,
   }))
-  snapshot.processes.items = rows
+  snapshot.processes!.items = rows
   render(<ProcessesPage snapshot={snapshot} />)
   await user.click(screen.getByRole('tab', { name: 'Individual processes' }))
   expect(screen.getAllByRole('row')).toHaveLength(51)

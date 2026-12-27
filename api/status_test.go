@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +15,11 @@ import (
 	"status/auth"
 	"status/config"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+var testPeers atomic.Int32
 
 const testCredentials = `"server":{"listen":"127.0.0.1:4000","secret":"test-signing-key-only","users":[{"name":"example-user","password":"test-only"}]}`
 
@@ -43,7 +47,9 @@ func testHandler(t *testing.T, apiOnly bool, sections ...string) (http.Handler, 
 	}
 	// Obtain a real bounded session through the Basic login interface.
 	login := httptest.NewRequest(http.MethodGet, "/api/auth", nil)
-	login.RemoteAddr = "192.0.2.25:1234"
+	// Each handler signs in from its own address: sign-in attempts are
+	// limited per peer for the whole test binary.
+	login.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", testPeers.Add(1))
 	login.SetBasicAuth("example-user", "test-only")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, login)
@@ -107,7 +113,7 @@ func TestCLI(t *testing.T) {
 		{"config", "check", "--config", filepath.Join(t.TempDir(), "missing")},
 		{"collect"}, {"collect", "unexpected"}, {"config", "check", "--collector"},
 		{"collect", "--config", path}, // no collector.data_dir
-		{"config", "migrate"}, {"config", "migrate", "--config", path},
+		{"config", "migrate"}, {"config", "migrate", "--config", path, "--collector", path},
 		{"version", "extra"}, {"help", "extra"},
 		{"serve", "--config", path, "--listen", "invalid"},
 	} {
@@ -164,10 +170,13 @@ func TestEmbeddedDashboardAndAPI(t *testing.T) {
 		{"GET", "/api/ok", 401},
 		{"GET", "/api/telemetry", 401},
 		{"GET", "/api/history", 401},
-		{"GET", "/api/config", 401},
-		{"PUT", "/api/config", 401},
-		{"DELETE", "/api/config", 401},
-		{"POST", "/api/config", 405},
+		{"GET", "/api/settings", 401},
+		{"PATCH", "/api/settings", 401},
+		{"DELETE", "/api/settings", 401},
+		{"POST", "/api/settings", 405},
+		{"PUT", "/api/settings", 405},
+		{"GET", "/api/config", 404},
+		{"GET", "/api/net", 401},
 		{"PUT", "/api/telemetry", 405},
 		{"GET", "/api/missing", 404},
 		{"GET", "/api/vhosts", 404},
@@ -260,6 +269,17 @@ func TestMigrateCommandProducesLoadableConfiguration(t *testing.T) {
 	}
 	if settings.Collector.DataDir != "/var/lib/example" || settings.Monitoring.Services[0].Unit != "ssh.service" || settings.Monitoring.Software.Tools[0].Command != "node" {
 		t.Fatalf("unexpected conversion: %+v", settings)
+	}
+	// A version 2 file is rewritten in the current format with its credentials
+	// and nothing is said about them on the notes stream.
+	out.Reset()
+	notes.Reset()
+	if err := run(context.Background(), []string{"config", "migrate", "--config", testConfig(t, `"monitoring":{"tailscale":true}`)}, &out, &notes); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"version": 3`) || !strings.Contains(out.String(), `"tailscale": true`) || strings.Contains(out.String(), `"tailscale": true,\n    "services"`) ||
+		notes.Len() == 0 || strings.Contains(notes.String(), "test-") {
+		t.Fatalf("version 2 file not converted: %s %s", out.String(), notes.String())
 	}
 	// 5.x files are recognized by the other commands and point here.
 	for _, command := range [][]string{{"config", "check", "--config", api}, {"collect", "--config", collector}} {

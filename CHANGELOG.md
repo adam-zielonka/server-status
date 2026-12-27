@@ -1,5 +1,53 @@
 # Changelog
 
+## 7.0.0 — 2026-12-27
+
+The dashboard was rebuilt around **modules**: every part of it can be turned
+off, and settings became an area of their own. Upgrading from 6.x replaces the
+executable only; see the [migration guide](docs/migration-7.0.md).
+
+- **Modules.** Resources, services, port checks, processes, filesystems,
+  directories, databases, backup storage, network interfaces, Tailscale,
+  Cloudflare Tunnels, system, tasks and software updates can each be turned off
+  under Settings → Modules. *Off for everyone* stops the work itself: the
+  collector skips the measurement, the API answers 404 for the module's
+  endpoints, and its pages, cards and issues leave every dashboard. *Hidden on
+  this device* hides it in one browser only. A page without a visible module
+  leaves the navigation.
+- **New settings.** Settings open as their own area with sections, a search
+  over every setting and a note on whether a section applies to the server or
+  to this device. A change applies at once, without a Save button; a setting
+  that differs from its default can be reset on its own, and "Restore defaults"
+  covers the server, the device or both. Lists of monitored items are edited in
+  a dialog, with the server's messages beside the affected field.
+- **Settings are stored one by one.** The configuration file's `monitoring`
+  section holds the defaults; only the settings changed on the dashboard are
+  saved (`<data_dir>/panel/settings.json`), so the rest keeps following the
+  file. In 6.x a saved section replaced the file's section as a whole.
+- **Alert thresholds.** CPU, memory and disk limits, the Tailscale key warning
+  and whether software updates count as an issue are settings
+  (`monitoring.alerts`). The defaults are the previous fixed values.
+- **Overview made of sections.** Issues, resource tiles, history, services,
+  system, tasks and the new storage, connectivity, top-process and
+  software-update summaries can each be turned off per browser.
+- **Appearance and behaviour per device.** Theme (system, light, dark), accent
+  color, 12/24-hour time, start page and refresh interval, including manual
+  refresh only.
+- **New interface.** A redesigned shell with a grouped sidebar, a menu on
+  narrow screens in place of the bottom bar, calmer cards and one layout for
+  every page. The "Skip to content" link no longer replaces the page address.
+- **Configuration format 3** adds `monitoring.modules` and `monitoring.alerts`
+  and replaces `monitoring.tailscale` with the `tailscale` module. Format 2
+  files are read unchanged; `config migrate` converts them.
+- **API.** `GET`/`PATCH`/`DELETE /api/settings` replace `/api/config`: a
+  request sets or resets single settings by path. The snapshot is schema
+  version 3, with a `modules` map and `null` for the sections of modules that
+  are off.
+
+**Breaking:** `/api/config` is removed, the snapshot schema is 3 and module
+endpoints can answer 404. Settings saved by the 6.x dashboard keep applying and
+their file is left untouched, so the previous executable can be put back.
+
 ## 6.1.3 — 2026-12-26
 
 - **Dependency updates.** Frontend: lucide-react 1.96, TanStack Query 5.108.9,

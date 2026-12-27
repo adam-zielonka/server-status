@@ -1,5 +1,5 @@
 // Node >=24 strips the validator's TypeScript types; no build or private data output.
-// Usage: validate-telemetry.mjs <file> [telemetry|history|config]
+// Usage: validate-telemetry.mjs <file> [telemetry|history|settings]
 import process from 'node:process'
 import console from 'node:console'
 import { readFileSync } from 'node:fs'
@@ -11,7 +11,7 @@ try {
   valid =
     !!file &&
     !extra.length &&
-    ['telemetry', 'history', 'config'].includes(endpoint) &&
+    ['telemetry', 'history', 'settings'].includes(endpoint) &&
     validEndpoint(endpoint, JSON.parse(readFileSync(file, 'utf8')))
 } catch {
   // Do not expose filenames, snapshot contents or parser errors.

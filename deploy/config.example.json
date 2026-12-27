@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "server": {
     "listen": "127.0.0.1:4000",
     "session_ttl_seconds": 43200,
@@ -31,7 +31,14 @@
       "remote_seconds": 300,
       "software_seconds": 21600
     },
-    "tailscale": true,
+    "modules": {
+      "tailscale": true
+    },
+    "alerts": {
+      "cpu_percent": 85,
+      "memory_percent": 90,
+      "disk_percent": 85
+    },
     "services": [
       { "name": "SSH", "unit": "ssh.service" },
       { "name": "Example application", "unit": "example.service" },

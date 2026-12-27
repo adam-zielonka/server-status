@@ -1,15 +1,39 @@
-import type {
-  ConfigState,
-  Endpoint,
-  EndpointMap,
-  HistoryPoint,
-  Monitoring,
-  ProcessInfo,
-  TelemetrySnapshot,
+import {
+  moduleIds,
+  type Endpoint,
+  type EndpointMap,
+  type HistoryPoint,
+  type Modules,
+  type Monitoring,
+  type ProcessInfo,
+  type SettingsPatch,
+  type SettingsState,
+  type TelemetrySnapshot,
 } from '@/types'
+import { canonical, getPath, setPath } from './settings'
+
+const allModules = (): Modules => Object.fromEntries(moduleIds.map((id) => [id, true])) as Modules
 
 // Every value in this module is synthetic. Never import production snapshots.
-export function demoTelemetry(now = Date.now()): TelemetrySnapshot {
+// A section is null while its module is off, exactly as the collector writes it.
+export function demoTelemetry(now = Date.now(), modules = allModules()): TelemetrySnapshot {
+  const snapshot = fullTelemetry(now)
+  snapshot.modules = { ...modules }
+  if (!modules.resources) snapshot.resources = null
+  if (!modules.resources && !modules.directories) snapshot.history = []
+  if (!modules.services) snapshot.services = null
+  if (!modules.processes) snapshot.processes = null
+  if (!modules.tailscale) snapshot.tailscale = null
+  if (!modules.directories) snapshot.directories = null
+  if (!modules.tasks) snapshot.jobs = null
+  if (!modules.databases) snapshot.databases = null
+  if (!modules.tunnels) snapshot.tunnels = null
+  if (!modules.software) snapshot.software = null
+  if (!modules.backup_stores) snapshot.backup_stores = null
+  return snapshot
+}
+
+function fullTelemetry(now: number): TelemetrySnapshot {
   const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString()
   const directoryBytes = (i: number) => ({
     'Application data': 2 * 1024 ** 3 + i * 32000,
@@ -112,10 +136,25 @@ export function demoTelemetry(now = Date.now()): TelemetrySnapshot {
     },
   ]
   return {
-    schema_version: 2,
+    schema_version: 3,
     enabled: true,
     collected_at: at(0),
     sample_interval_seconds: 60,
+    modules: allModules(),
+    databases: [
+      {
+        name: 'Application database',
+        status: 'healthy',
+        checked_at: at(180),
+        limit_bytes: 500_000_000,
+        bytes: 118_400_000,
+        available_bytes: 381_600_000,
+        used_percent: 23.7,
+        connections: 6,
+        tls: true,
+        latency_ms: 4,
+      },
+    ],
     resources: history.at(-1)!,
     history,
     services: [
@@ -286,7 +325,14 @@ function demoMonitoring(): Monitoring {
     },
     intervals: { directories_seconds: 900, remote_seconds: 300, software_seconds: 21600 },
     cpu_capacity_cores: null,
-    tailscale: true,
+    modules: allModules(),
+    alerts: {
+      cpu_percent: 85,
+      memory_percent: 90,
+      disk_percent: 85,
+      software_updates: true,
+      tailscale_key_days: 14,
+    },
     services: [
       'SSH',
       'Application',
@@ -317,7 +363,15 @@ function demoMonitoring(): Monitoring {
         max_age_seconds: 172800,
       },
     ],
-    databases: [],
+    databases: [
+      {
+        name: 'Application database',
+        kind: 'postgres',
+        limit_bytes: 500_000_000,
+        service: 'example',
+        service_file: '/etc/server-status/pg_service.conf',
+      },
+    ],
     tunnels: [
       {
         name: 'Example application tunnel',
@@ -345,13 +399,22 @@ function demoMonitoring(): Monitoring {
   }
 }
 
-function demoConfig(monitoring: Monitoring, source: ConfigState['source']): ConfigState {
+// Demo changes live in this tab's memory only; nothing is sent or stored.
+let demoOverrides: Record<string, unknown> = {}
+let demoUpdatedAt: string | null = null
+
+function demoSettings(): SettingsState {
+  const defaults = demoMonitoring()
+  let values = demoMonitoring()
+  for (const [path, value] of Object.entries(demoOverrides))
+    values = setPath(values, path, structuredClone(value))
   return {
     editable: true,
-    source,
-    updated_at: source === 'panel' ? new Date().toISOString() : null,
+    values,
+    defaults,
+    overrides: Object.keys(demoOverrides).sort(),
+    updated_at: demoUpdatedAt,
     error: null,
-    monitoring,
     server: { listen: '127.0.0.1:4000', session_ttl_seconds: 43200, users: ['demo'] },
     collector: {
       enabled: true,
@@ -372,21 +435,29 @@ function demoConfig(monitoring: Monitoring, source: ConfigState['source']): Conf
   }
 }
 
-// Demo edits live in this tab's memory only; nothing is sent or stored.
-let demoSettings: ConfigState | undefined
-
-export function demoSaveConfig(monitoring: Monitoring): ConfigState {
-  demoSettings = demoConfig(structuredClone(monitoring), 'panel')
-  return structuredClone(demoSettings)
+// Like the server, only values that differ from the defaults are kept.
+export function demoPatchSettings(patch: SettingsPatch): SettingsState {
+  const defaults = demoMonitoring()
+  const next = { ...demoOverrides }
+  for (const path of patch.reset || []) delete next[path]
+  for (const [path, value] of Object.entries(patch.set || {})) {
+    if (canonical(value) === canonical(getPath(defaults, path))) delete next[path]
+    else next[path] = structuredClone(value)
+  }
+  demoOverrides = next
+  demoUpdatedAt = Object.keys(next).length ? new Date().toISOString() : null
+  return demoSettings()
 }
 
-export function demoResetConfig(): ConfigState {
-  demoSettings = undefined
-  return demoConfig(demoMonitoring(), 'file')
+export function demoResetSettings(): SettingsState {
+  demoOverrides = {}
+  demoUpdatedAt = null
+  return demoSettings()
 }
 
 export function demoEndpoint<K extends Endpoint>(endpoint: K): EndpointMap[K] {
-  const telemetry = demoTelemetry()
+  const settings = demoSettings()
+  const telemetry = demoTelemetry(Date.now(), settings.values.modules)
   const data: EndpointMap = {
     ok: 'ok',
     system: {
@@ -447,7 +518,7 @@ export function demoEndpoint<K extends Endpoint>(endpoint: K): EndpointMap[K] {
     ],
     telemetry,
     history: telemetry.history,
-    config: structuredClone(demoSettings) ?? demoConfig(demoMonitoring(), 'file'),
+    settings,
   }
   return data[endpoint]
 }

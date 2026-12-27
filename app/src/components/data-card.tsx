@@ -26,10 +26,8 @@ export function DataCard({
   retry,
 }: DataCardProps) {
   return (
-    <Card
-      className={cn('min-w-0 gap-0 overflow-hidden border-border/80 py-0 shadow-xs', className)}
-    >
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b border-border/70 px-5 py-4">
+    <Card className={cn('min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none', className)}>
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b px-5 py-4">
         <div className="min-w-0 flex-1 basis-48">
           <CardTitle role="heading" aria-level={2} className="text-sm font-semibold tracking-tight">
             {title}

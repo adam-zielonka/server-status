@@ -1,13 +1,26 @@
 import type {
+  Alerts,
   BackupStoreInfo,
   HistoryMetric,
   HistoryPoint,
   Job,
   JobHealth,
+  ModuleId,
   Page,
+  ServiceHealth,
+  SoftwareInfo,
   TelemetrySnapshot,
 } from '@/types'
 import { formatPercent, isNumber } from './format'
+
+// The thresholds a server uses until its settings say otherwise.
+export const defaultAlerts: Alerts = {
+  cpu_percent: 85,
+  memory_percent: 90,
+  disk_percent: 85,
+  software_updates: true,
+  tailscale_key_days: 14,
+}
 
 export function ageSeconds(value?: string | null, now = Date.now()): number | null {
   const at = value ? Date.parse(value) : NaN
@@ -82,14 +95,17 @@ export interface MonitoringIssue {
   message: string
   page: Page
   severity: 'critical' | 'warning'
+  // The module the issue belongs to; none for the collector itself.
+  module?: ModuleId
 }
 
 // The current sample is polled more often than the recorded series, so join
 // them: charts and current readings then never disagree about the latest point.
 export function withCurrentSample(
   history: HistoryPoint[] | undefined,
-  current: HistoryPoint,
+  current: HistoryPoint | null,
 ): HistoryPoint[] {
+  if (!current) return history ?? []
   if (!history?.length) return [current]
   const last = Date.parse(history[history.length - 1].at)
   const at = Date.parse(current.at)
@@ -124,41 +140,49 @@ export function resourceSampleIsStale(snapshot: TelemetrySnapshot, now = Date.no
   )
 }
 
-export function monitoringIssues(snapshot: TelemetrySnapshot, now = Date.now()): MonitoringIssue[] {
+export function monitoringIssues(
+  snapshot: TelemetrySnapshot,
+  now = Date.now(),
+  alerts: Alerts = defaultAlerts,
+): MonitoringIssue[] {
   const issues: MonitoringIssue[] = []
   const add = (
     id: string,
     message: string,
     page: Page,
+    module?: ModuleId,
     severity: MonitoringIssue['severity'] = 'warning',
-  ) => issues.push({ id, message, page, severity })
+  ) => issues.push({ id, message, page, severity, module })
+  const on = snapshot.modules
   if (snapshotIsStale(snapshot, now))
-    add('snapshot', 'Monitoring data is stale. Current health cannot be confirmed.', 'system')
-  else if (resourceSampleIsStale(snapshot, now))
+    add('snapshot', 'Monitoring data is stale. Current health cannot be confirmed.', 'overview')
+  else if (on.resources && resourceSampleIsStale(snapshot, now))
     add(
       'samples',
       'Resource samples are stale or unavailable. Current CPU usage cannot be confirmed.',
       'overview',
+      'resources',
     )
   if (snapshot.config_error)
     add(
       'settings',
-      'Panel settings were rejected; the collector is using the configuration file.',
+      'Saved settings were rejected; the collector is using the configuration file.',
       'settings',
     )
-  for (const service of snapshot.services)
+  for (const service of snapshot.services || [])
     if (service.error || service.state !== 'active')
       add(
         `service:${service.id}`,
         `${service.name}: ${service.error ? 'state unavailable' : service.state}`,
         'services',
+        'services',
         service.state === 'failed' ? 'critical' : 'warning',
       )
-  const point = latestHistoryPoint(snapshot.history, now)
+  const point = on.resources ? latestHistoryPoint(snapshot.history, now) : undefined
   const thresholds: [HistoryMetric, number, string, Page][] = [
-    ['cpu_percent', 85, 'CPU usage', 'processes'],
-    ['memory_percent', 90, 'Memory working set', 'processes'],
-    ['disk_percent', 85, 'Disk usage', 'storage'],
+    ['cpu_percent', alerts.cpu_percent, 'CPU usage', 'processes'],
+    ['memory_percent', alerts.memory_percent, 'Memory working set', 'processes'],
+    ['disk_percent', alerts.disk_percent, 'Disk usage', 'storage'],
   ]
   for (const [field, threshold, label, page] of thresholds) {
     const value = point?.[field]
@@ -169,34 +193,44 @@ export function monitoringIssues(snapshot: TelemetrySnapshot, now = Date.now()):
           ? `${label} was high (${formatPercent(value)}) in the last recorded sample.`
           : `${label} is high (${formatPercent(value)}).`,
         page,
-        value >= 95 ? 'critical' : 'warning',
+        'resources',
+        value >= Math.max(95, threshold) ? 'critical' : 'warning',
       )
   }
   const ts = snapshot.tailscale
   if (ts && (ts.error || ts.state !== 'Running' || !ts.online))
-    add('tailscale', 'Tailscale connectivity needs attention.', 'network')
+    add('tailscale', 'Tailscale connectivity needs attention.', 'network', 'tailscale')
   if (ts?.services?.some((s) => s.funnel))
-    add('funnel', 'A Tailscale route is publicly exposed through Funnel.', 'network')
-  if (isNumber(ts?.key_days_remaining) && ts.key_days_remaining <= 14)
-    add('node-key', 'The Tailscale node key expires within 14 days or has expired.', 'network')
-  for (const job of snapshot.jobs) {
+    add('funnel', 'A Tailscale route is publicly exposed through Funnel.', 'network', 'tailscale')
+  if (isNumber(ts?.key_days_remaining) && ts.key_days_remaining <= alerts.tailscale_key_days)
+    add(
+      'node-key',
+      ts.key_days_remaining <= 0
+        ? 'The Tailscale node key has expired.'
+        : `The Tailscale node key expires in ${ts.key_days_remaining} ${ts.key_days_remaining === 1 ? 'day' : 'days'}.`,
+      'network',
+      'tailscale',
+    )
+  for (const job of snapshot.jobs || []) {
     const health = jobHealth(job, now)
     if (['failure', 'overdue', 'unknown'].includes(health))
       add(
         `job:${job.name}`,
         `${job.name}: ${health}`,
         'tasks',
+        'tasks',
         health === 'failure' ? 'critical' : 'warning',
       )
     if (job.timer_state && job.timer_state !== 'active')
-      add(`timer:${job.name}`, `${job.name}: scheduler is ${job.timer_state}`, 'tasks')
+      add(`timer:${job.name}`, `${job.name}: scheduler is ${job.timer_state}`, 'tasks', 'tasks')
   }
-  for (const directory of snapshot.directories)
+  for (const directory of snapshot.directories || [])
     if (directory.error)
       add(
         `directory:${directory.name}`,
         `${directory.name}: directory size could not be refreshed.`,
         'storage',
+        'directories',
       )
   for (const database of snapshot.databases || []) {
     if (database.error || database.status !== 'healthy')
@@ -204,6 +238,7 @@ export function monitoringIssues(snapshot: TelemetrySnapshot, now = Date.now()):
         `database:${database.name}`,
         `${database.name}: database ${database.error ? 'unknown' : database.status}`,
         'storage',
+        'databases',
         database.status === 'failure' ? 'critical' : 'warning',
       )
     if (database.tls === false)
@@ -211,6 +246,7 @@ export function monitoringIssues(snapshot: TelemetrySnapshot, now = Date.now()):
         `tls:${database.name}`,
         `${database.name}: database connection is not encrypted`,
         'storage',
+        'databases',
       )
   }
   for (const store of snapshot.backup_stores || []) {
@@ -220,6 +256,7 @@ export function monitoringIssues(snapshot: TelemetrySnapshot, now = Date.now()):
         `backup-store:${store.name}`,
         `${store.name}: backup storage ${stale ? 'stale' : store.error ? 'unknown' : store.status}`,
         'storage',
+        'backup_stores',
         !stale && !store.error && store.status === 'failure' ? 'critical' : 'warning',
       )
   }
@@ -229,29 +266,42 @@ export function monitoringIssues(snapshot: TelemetrySnapshot, now = Date.now()):
         `tunnel:${tunnel.name}`,
         `${tunnel.name}: tunnel ${tunnel.error ? 'unknown' : tunnel.status}`,
         'network',
+        'tunnels',
         tunnel.status === 'failure' ? 'critical' : 'warning',
       )
   const software = snapshot.software
   if (software) {
     if (softwareIsStale(software, now))
-      add('software-stale', 'Software update checks are stale.', 'software')
-    const count =
-      software.tools.filter((t) => t.status === 'update_available').length +
-      (software.apt?.updates.length || 0)
-    if (count) add('software-updates', `${count} software updates available.`, 'software')
+      add('software-stale', 'Software update checks are stale.', 'software', 'software')
+    const count = softwareUpdateCount(software)
+    if (count && alerts.software_updates)
+      add(
+        'software-updates',
+        `${count} software ${count === 1 ? 'update' : 'updates'} available.`,
+        'software',
+        'software',
+      )
     if (software.apt?.error || software.tools.some((t) => t.error || t.status === 'unknown'))
-      add('software-unknown', 'Some software versions could not be checked.', 'software')
+      add(
+        'software-unknown',
+        'Some software versions could not be checked.',
+        'software',
+        'software',
+      )
   }
   return issues.sort(
     (a, b) => Number(b.severity === 'critical') - Number(a.severity === 'critical'),
   )
 }
 
-export function monitoringAlerts(snapshot: TelemetrySnapshot, now = Date.now()): string[] {
-  return monitoringIssues(snapshot, now).map((issue) => issue.message)
+export function softwareUpdateCount(software: SoftwareInfo): number {
+  return (
+    software.tools.filter((t) => t.status === 'update_available').length +
+    (software.apt?.updates.length || 0)
+  )
 }
 
-export function softwareIsStale(software: import('@/types').SoftwareInfo, now: number): boolean {
+export function softwareIsStale(software: SoftwareInfo, now: number): boolean {
   const age = ageSeconds(software.checked_at, now)
   return (
     age === null ||
@@ -260,14 +310,17 @@ export function softwareIsStale(software: import('@/types').SoftwareInfo, now: n
   )
 }
 
+export const serviceNeedsAttention = (row: ServiceHealth): boolean =>
+  !!row.error || row.state !== 'active'
+
 // A single summary keeps the overview metric and Services header in agreement.
 export function serviceSummary(
   snapshot: TelemetrySnapshot | undefined,
   sourceState: 'loading' | 'error' | 'disabled' | 'stale' | 'ready',
 ) {
   const active =
-    snapshot?.services.filter((row) => row.state === 'active' && !row.error).length || 0
-  const total = snapshot?.services.length || 0
+    snapshot?.services?.filter((row) => row.state === 'active' && !row.error).length || 0
+  const total = snapshot?.services?.length || 0
   if (sourceState === 'loading')
     return { value: 'Loading', label: 'Loading', state: 'loading', detail: 'Waiting for telemetry' }
   if (sourceState === 'error')
@@ -284,7 +337,7 @@ export function serviceSummary(
       value: 'Not enabled',
       label: 'Not enabled',
       state: 'disabled',
-      detail: 'Port checks available in Services',
+      detail: 'Needs the collector',
     }
   if (sourceState === 'stale')
     return {
@@ -298,7 +351,7 @@ export function serviceSummary(
       value: 'Not configured',
       label: 'Not configured',
       state: 'unconfigured',
-      detail: 'No system services configured for monitoring',
+      detail: 'No services chosen for monitoring',
     }
   return {
     value: `${active} / ${total}`,

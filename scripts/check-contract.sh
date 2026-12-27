@@ -7,10 +7,12 @@ fixture_dir=$(mktemp -d)
 trap 'rm -rf "$fixture_dir"' EXIT HUP INT TERM
 cd "$repo_root/api"
 SERVER_STATUS_CONTRACT_DIR="$fixture_dir" "${GO:-go}" test -count=1 -run '^TestFrontendContractFixtures$' ./collector
-SERVER_STATUS_CONTRACT_DIR="$fixture_dir" "${GO:-go}" test -count=1 -run '^TestSettingsPanelAPI$' .
+SERVER_STATUS_CONTRACT_DIR="$fixture_dir" "${GO:-go}" test -count=1 -run '^TestSettingsAPI$' .
 validate="$repo_root/app/scripts/validate-telemetry.mjs"
 for fixture in "$fixture_dir"/telemetry-*.json; do
     "${NODE:-node}" "$validate" "$fixture" telemetry
 done
 "${NODE:-node}" "$validate" "$fixture_dir/history.json" history
-"${NODE:-node}" "$validate" "$fixture_dir/config.json" config
+for fixture in "$fixture_dir"/settings-*.json; do
+    "${NODE:-node}" "$validate" "$fixture" settings
+done

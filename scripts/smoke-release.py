@@ -38,15 +38,24 @@ def main():
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         password = secrets.token_urlsafe(32)
+        # A 6.x configuration file: 7.0 must read it unchanged.
         settings = {"version": 2,
                     "server": {"listen": f"127.0.0.1:{port}", "secret": secrets.token_hex(32),
                                "users": [{"name": "release-test", "password": password}]},
                     "collector": {"data_dir": str(data)},
-                    "monitoring": {"cpu_capacity_cores": 1,
+                    "monitoring": {"cpu_capacity_cores": 1, "tailscale": False,
                                    "ports": {"hosts": ["127.0.0.1"],
                                              "services": [{"name": "Release test", "port": port}]}}}
         config = root / "config.json"
         config.write_text(json.dumps(settings)); config.chmod(0o600)
+        # Settings saved by the 6.x dashboard: read until the first 7.0 save and
+        # never modified, so the previous release can be put back.
+        panel = data / "panel"
+        panel.mkdir(mode=0o700)
+        legacy_panel = panel / "monitoring.json"
+        legacy_text = json.dumps({"version": 2, "monitoring": dict(
+            settings["monitoring"], directories=[{"name": "Imported", "path": str(root)}])})
+        legacy_panel.write_text(legacy_text); legacy_panel.chmod(0o600)
 
         # A 5.x snapshot left in the data directory: its retained history must be
         # imported once and observed samples must not change.
@@ -71,7 +80,11 @@ def main():
             assert lines[0] == point, "retained history changed"
             assert len(lines) == run + 2, "each collection must add exactly one sample"
             current = json.loads(snapshot.read_text())
-            assert current["schema_version"] == 2 and "history" not in current
+            assert current["schema_version"] == 3 and "history" not in current
+            assert current["modules"]["resources"] and not current["modules"]["tailscale"]
+            assert current["tailscale"] is None, "a module that is off must not be measured"
+            assert [d["name"] for d in current["directories"]] == ["Imported"], \
+                "settings saved by 6.x must stay in use"
             assert (current["resources"]["cpu_percent"] is not None) == (run > 0), \
                 "CPU must be averaged between runs and unknown on the first"
             assert snapshot.stat().st_mode & 0o777 == 0o640
@@ -126,10 +139,11 @@ def main():
             assert claims["exp"] > time.time()
             bearer = "Bearer " + token
             for endpoint in ["ok", "system", "memory", "load-average", "file-system", "net",
-                             "services", "telemetry", "history", "config"]:
+                             "services", "telemetry", "history", "settings"]:
                 status, _, body = request("/api/" + endpoint, bearer)
                 assert status == 200 and "data" in json.loads(body), "authenticated endpoint failed: " + endpoint
-            for endpoint in ["history", "config"]:
+            assert request("/api/config", bearer)[0] == 404
+            for endpoint in ["history", "settings"]:
                 path = root / ("payload-" + endpoint + ".json")
                 path.write_text(json.dumps(json.loads(request("/api/" + endpoint, bearer)[2])["data"]))
                 validate(path, endpoint)
@@ -137,22 +151,42 @@ def main():
             status, headers, _ = request("/api/telemetry", bearer)
             assert request("/api/telemetry", bearer, headers={"If-None-Match": headers["ETag"]})[0] == 304
             assert request("/api/telemetry", bearer, headers={"Accept-Encoding": "gzip"})[1]["Content-Encoding"] == "gzip"
-            # Settings saved in the panel are used by the next collection.
-            status, _, body = request("/api/config", bearer)
-            state = json.loads(body)["data"]
-            assert state["editable"] and state["source"] == "file"
-            monitoring = state["monitoring"]
-            monitoring["directories"] = [{"name": "Release test", "path": str(root)}]
-            status, _, body = request("/api/config", bearer, "PUT", {"monitoring": monitoring})
-            assert status == 200 and json.loads(body)["data"]["source"] == "panel"
-            assert request("/api/config", bearer, "PUT", {"monitoring": {}, "collector": {}})[0] == 400
-            assert request("/api/config", None, "PUT", {"monitoring": monitoring})[0] == 401
+            # Settings changed in the dashboard are used by the next collection.
+            def settings_request(method="GET", body=None, authorization=bearer):
+                status, _, raw = request("/api/settings", authorization, method, body)
+                return status, json.loads(raw).get("data")
+
+            status, state = settings_request()
+            assert state["editable"] and state["overrides"] == ["directories"], "6.x settings were not imported"
+            assert state["values"]["modules"]["software"] and not state["values"]["modules"]["tailscale"]
+            status, state = settings_request("PATCH", {"set": {
+                "directories": [{"name": "Release test", "path": str(root)}],
+                "modules.software": False, "modules.ports": False, "alerts.disk_percent": 70}})
+            assert status == 200, "settings were not saved"
+            assert state["overrides"] == ["alerts.disk_percent", "directories", "modules.ports", "modules.software"]
+            assert (panel / "settings.json").stat().st_mode & 0o777 == 0o600
+            assert legacy_panel.read_text() == legacy_text, "6.x settings file was modified"
+            path = root / "payload-settings-changed.json"
+            path.write_text(json.dumps(state)); validate(path, "settings")
+            # A module that is off is no longer served or measured.
+            assert request("/api/services", bearer)[0] == 404
+            assert request("/api/net", bearer)[0] == 200
+            assert settings_request("PATCH", {"set": {"alerts.disk_percent": 0}})[0] == 400
+            assert settings_request("PATCH", {"set": {"server.listen": "0.0.0.0:1"}})[0] == 400
+            assert settings_request("PATCH", {"set": {"modules.software": True}}, None)[0] == 401
             subprocess.run([str(binary), "collect", "--config", str(config)],
                            check=True, stdout=subprocess.DEVNULL, timeout=60)
             current = json.loads(snapshot.read_text())
             assert [d["name"] for d in current["directories"]] == ["Release test"] and not current["config_error"]
-            status, _, body = request("/api/config", bearer, "DELETE")
-            assert status == 200 and json.loads(body)["data"]["source"] == "file"
+            assert current["software"] is None and not current["modules"]["software"]
+            assert current["resources"] is not None and not current["modules"]["ports"]
+            validate(snapshot, "telemetry")
+            status, state = settings_request("PATCH", {"reset": ["modules.ports"]})
+            assert status == 200 and "modules.ports" not in state["overrides"]
+            assert request("/api/services", bearer)[0] == 200
+            status, state = settings_request("DELETE")
+            assert status == 200 and state["overrides"] == [] and state["values"]["directories"] == []
+            assert legacy_panel.read_text() == legacy_text, "6.x settings file was modified"
         finally:
             process.terminate()
             try:
@@ -161,7 +195,7 @@ def main():
                 process.kill(); process.wait()
                 raise AssertionError("graceful shutdown timed out")
         assert process.returncode == 0, "shutdown failed"
-        print("Embedded assets, authenticated API, settings panel, expiry, denial and shutdown: passed")
+        print("Embedded assets, authenticated API, settings, modules, expiry, denial and shutdown: passed")
     print("Native artifact SHA-256:", hashlib.sha256(binary.read_bytes()).hexdigest())
 
 

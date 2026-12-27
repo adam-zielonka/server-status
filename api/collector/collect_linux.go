@@ -47,6 +47,9 @@ type counters struct {
 	BootSeconds  float64        `json:"boot_seconds"`
 	CPUUsageUsec *int64         `json:"cpu_usage_usec"`
 	Processes    map[int]ticked `json:"processes"`
+	// Virtualization cannot change while the system is up, so it is detected
+	// once per boot instead of starting a program on every run.
+	Virtualization string `json:"virtualization,omitempty"`
 	// History bookkeeping: when expired samples were last dropped and which
 	// CPU capacity the stored percentages refer to.
 	HistoryCompactedAt time.Time `json:"history_compacted_at"`
@@ -70,10 +73,14 @@ func (c counters) elapsedSince(previous counters, limit time.Duration) float64 {
 	return elapsed
 }
 
+// collect takes one sample. A module that is turned off costs nothing: its
+// programs are not started, its files are not read and its section of the
+// snapshot is null.
 func (s sampler) collect(ctx context.Context, cfg *config.Config) error {
 	files := cfg.Collector
 	effective := cfg.EffectiveMonitoring()
 	monitoring := effective.Monitoring
+	on := monitoring.Modules.On
 	previous := readObject(files.SnapshotFile())
 	var before counters
 	readJSON(files.StateFile(), &before)
@@ -82,117 +89,172 @@ func (s sampler) collect(ctx context.Context, cfg *config.Config) error {
 	if err != nil || ticks < 1 {
 		return errCollection
 	}
-	container, err := s.container(ctx, float64(ticks))
-	if err != nil {
-		return err
-	}
-	applyCPUCapacity(container, monitoring.CPUCapacityCores)
-	capacity := numeric(container["effective_cpu_cores"])
-
-	processes := readProcesses("/proc")
-	after := counters{CPUUsageUsec: optionalCPUCounter(), Processes: make(map[int]ticked, len(processes))}
+	var after counters
 	if after.BootSeconds, err = bootSeconds(); err != nil {
 		return err
 	}
 	if id, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
 		after.BootID = strings.TrimSpace(string(id))
 	}
-	for pid, p := range processes {
-		after.Processes[pid] = ticked{Start: p.Start, Ticks: p.Ticks}
+	if after.BootID != "" && after.BootID == before.BootID {
+		after.Virtualization = before.Virtualization
 	}
-	interval := time.Duration(files.SampleIntervalSeconds) * time.Second
-	elapsed := after.elapsedSince(before, max(5*interval, 5*time.Minute))
-	var cpu any
-	if elapsed > 0 && capacity > 0 && before.CPUUsageUsec != nil && after.CPUUsageUsec != nil && *after.CPUUsageUsec >= *before.CPUUsageUsec {
-		cpu = round(float64(*after.CPUUsageUsec-*before.CPUUsageUsec)/1e6/elapsed/capacity*100, 2)
-	}
-	var earlier map[int]ticked
-	if elapsed > 0 {
-		earlier = before.Processes
-	}
-
-	s.systemd = s.systemdUnits(ctx, monitoring.Services, monitoring.Tasks)
-	directories := s.directories(ctx, monitoring.Directories, rows(previous["directories"]), now, monitoring.Intervals.DirectoriesSeconds)
-	services := s.services(ctx, monitoring.Services, rows(previous["services"]))
-	oldJobs := byName(rows(previous["jobs"]), "name")
-	jobs := []row{}
-	for _, item := range monitoring.Tasks {
-		old := oldJobs[item.Name]
-		if item.Kind == "systemd" {
-			jobs = append(jobs, s.systemdJob(ctx, item, old))
-		} else {
-			jobs = append(jobs, s.githubJob(ctx, item, old, now, monitoring.Intervals.RemoteSeconds))
-		}
-	}
-
-	var disk unix.Statfs_t
-	if err := unix.Statfs("/", &disk); err != nil {
+	// Allocation is always read: it is a handful of small files and the
+	// denominator of every percentage.
+	container, err := s.container(ctx, float64(ticks), after.Virtualization)
+	if err != nil {
 		return err
 	}
-	total := float64(disk.Blocks) * float64(disk.Bsize)
-	used := float64(disk.Blocks-disk.Bfree) * float64(disk.Bsize)
-	available := float64(disk.Bavail) * float64(disk.Bsize)
-	if total <= 0 {
-		return errCollection
+	// An undetected environment is looked up again on the next run.
+	if virt := text(container["virtualization"]); virt != undetectedVirtualization {
+		after.Virtualization = virt
 	}
-	diskPercent := float64(0)
-	if used+available > 0 {
-		diskPercent = round(used/(used+available)*100, 2)
-	}
-	limit := numeric(container["visible_memory_bytes"])
-	if value := container["memory_limit_bytes"].(*int64); value != nil && *value > 0 {
-		limit = float64(*value)
-	}
-	var memoryPercent any
-	memory := container["memory_working_set_bytes"]
-	if memory != nil && limit > 0 {
-		memoryPercent = round(numeric(memory)/limit*100, 2)
-	}
-	point := row{"at": iso(now), "cpu_percent": cpu, "cpu_capacity_cores": capacity, "memory_percent": memoryPercent, "disk_percent": diskPercent, "memory_bytes": memory, "disk_used_bytes": int64(used)}
-	// Directory sizes enter history only when measured, not on every sample.
-	scanned := row{}
-	for _, entry := range directories {
-		if entry["bytes"] != nil && entry["error"] == nil && entry["collected_at"] == point["at"] {
-			scanned[text(entry["name"])] = entry["bytes"]
-		}
-	}
-	if len(scanned) > 0 {
-		point["directory_bytes"] = scanned
+	applyCPUCapacity(container, monitoring.CPUCapacityCores)
+	capacity := numeric(container["effective_cpu_cores"])
+	interval := time.Duration(files.SampleIntervalSeconds) * time.Second
+	elapsed := after.elapsedSince(before, max(5*interval, 5*time.Minute))
+
+	snapshot := row{
+		"schema_version": 3, "enabled": true, "sample_interval_seconds": files.SampleIntervalSeconds,
+		"config_error": nullable(effective.Error), "modules": monitoring.Modules, "container": container,
+		"resources": nil, "services": nil, "processes": nil, "tailscale": nil, "directories": nil, "jobs": nil,
+		"databases": nil, "tunnels": nil, "software": nil, "backup_stores": nil,
 	}
 
-	tunnels := monitoring.Tunnels
-	if monitoring.DiscoverTunnels {
-		tunnels = discoverTunnels("/proc", processes, tunnels)
+	// The process table serves two modules; it is read once, or not at all.
+	var processes map[int]process
+	discover := on(config.ModuleTunnels) && monitoring.DiscoverTunnels
+	if on(config.ModuleProcesses) || discover {
+		processes = readProcesses("/proc")
 	}
-	var tailscale any
-	if monitoring.Tailscale {
-		tailscale = s.tailscale(ctx)
+	if on(config.ModuleProcesses) {
+		after.Processes = make(map[int]ticked, len(processes))
+		for pid, p := range processes {
+			after.Processes[pid] = ticked{Start: p.Start, Ticks: p.Ticks}
+		}
+		var earlier map[int]ticked
+		if elapsed > 0 {
+			earlier = before.Processes
+		}
+		snapshot["processes"] = topProcesses(earlier, processes, elapsed, float64(ticks))
 	}
-	snapshot := row{
-		"schema_version": 2, "enabled": true, "sample_interval_seconds": files.SampleIntervalSeconds,
-		"config_error": nullable(effective.Error), "resources": point,
-		"services": services, "processes": topProcesses(earlier, processes, elapsed, float64(ticks)),
-		"container": container, "tailscale": tailscale, "directories": directories, "jobs": jobs,
-		"databases":     s.databases(ctx, monitoring.Databases, rows(previous["databases"]), now, monitoring.Intervals.RemoteSeconds),
-		"tunnels":       collectTunnels(ctx, tunnels),
-		"software":      s.software(ctx, monitoring.Software, monitoring.Intervals.SoftwareSeconds, previous["software"], now),
-		"backup_stores": collectBackupStores(monitoring.BackupStores, now),
+
+	var units []Unit
+	var tasks []Job
+	if on(config.ModuleServices) {
+		units = monitoring.Services
+	}
+	if on(config.ModuleTasks) {
+		tasks = monitoring.Tasks
+	}
+	s.systemd = s.systemdUnits(ctx, units, tasks)
+	if on(config.ModuleServices) {
+		snapshot["services"] = s.services(ctx, units, rows(previous["services"]))
+	}
+	if on(config.ModuleTasks) {
+		oldJobs := byName(rows(previous["jobs"]), "name")
+		jobs := []row{}
+		for _, item := range tasks {
+			old := oldJobs[item.Name]
+			if item.Kind == "systemd" {
+				jobs = append(jobs, s.systemdJob(ctx, item, old))
+			} else {
+				jobs = append(jobs, s.githubJob(ctx, item, old, now, monitoring.Intervals.RemoteSeconds))
+			}
+		}
+		snapshot["jobs"] = jobs
+	}
+
+	// One history line holds the resource sample and any directory sizes
+	// measured in this run. With resources off, a line is written only when a
+	// directory was measured.
+	var point row
+	if on(config.ModuleResources) {
+		after.CPUUsageUsec = optionalCPUCounter()
+		var cpu any
+		if elapsed > 0 && capacity > 0 && before.CPUUsageUsec != nil && after.CPUUsageUsec != nil && *after.CPUUsageUsec >= *before.CPUUsageUsec {
+			cpu = round(float64(*after.CPUUsageUsec-*before.CPUUsageUsec)/1e6/elapsed/capacity*100, 2)
+		}
+		var disk unix.Statfs_t
+		if err := unix.Statfs("/", &disk); err != nil {
+			return err
+		}
+		total := float64(disk.Blocks) * float64(disk.Bsize)
+		used := float64(disk.Blocks-disk.Bfree) * float64(disk.Bsize)
+		available := float64(disk.Bavail) * float64(disk.Bsize)
+		if total <= 0 {
+			return errCollection
+		}
+		diskPercent := float64(0)
+		if used+available > 0 {
+			diskPercent = round(used/(used+available)*100, 2)
+		}
+		limit := numeric(container["visible_memory_bytes"])
+		if value := container["memory_limit_bytes"].(*int64); value != nil && *value > 0 {
+			limit = float64(*value)
+		}
+		var memoryPercent any
+		memory := container["memory_working_set_bytes"]
+		if memory != nil && limit > 0 {
+			memoryPercent = round(numeric(memory)/limit*100, 2)
+		}
+		point = row{"at": iso(now), "cpu_percent": cpu, "cpu_capacity_cores": capacity, "memory_percent": memoryPercent, "disk_percent": diskPercent, "memory_bytes": memory, "disk_used_bytes": int64(used)}
+		snapshot["resources"] = point
+	}
+	if on(config.ModuleDirectories) {
+		directories := s.directories(ctx, monitoring.Directories, rows(previous["directories"]), now, monitoring.Intervals.DirectoriesSeconds)
+		snapshot["directories"] = directories
+		scanned := row{}
+		for _, entry := range directories {
+			if entry["bytes"] != nil && entry["error"] == nil && entry["collected_at"] == iso(now) {
+				scanned[text(entry["name"])] = entry["bytes"]
+			}
+		}
+		if len(scanned) > 0 {
+			if point == nil {
+				point = row{"at": iso(now), "cpu_percent": nil, "cpu_capacity_cores": capacity, "memory_percent": nil, "disk_percent": nil}
+			}
+			point["directory_bytes"] = scanned
+		}
+	}
+
+	if on(config.ModuleTunnels) {
+		tunnels := monitoring.Tunnels
+		if discover {
+			tunnels = discoverTunnels("/proc", processes, tunnels)
+		}
+		snapshot["tunnels"] = collectTunnels(ctx, tunnels)
+	}
+	if on(config.ModuleTailscale) {
+		snapshot["tailscale"] = s.tailscale(ctx)
+	}
+	if on(config.ModuleDatabases) {
+		snapshot["databases"] = s.databases(ctx, monitoring.Databases, rows(previous["databases"]), now, monitoring.Intervals.RemoteSeconds)
+	}
+	if on(config.ModuleSoftware) {
+		snapshot["software"] = s.software(ctx, monitoring.Software, monitoring.Intervals.SoftwareSeconds, previous["software"], now)
+	}
+	if on(config.ModuleBackupStores) {
+		snapshot["backup_stores"] = collectBackupStores(monitoring.BackupStores, now)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	after.HistoryCompactedAt, after.HistoryCapacity = before.HistoryCompactedAt, capacity
-	sinceCompaction := now.Sub(before.HistoryCompactedAt)
-	if _, err := os.Stat(files.HistoryFile()); err != nil || before.HistoryCapacity != capacity || sinceCompaction < 0 || sinceCompaction >= historyCompactEvery {
-		legacyContainer, _ := previous["container"].(map[string]any)
-		err = compactHistory(files.HistoryFile(), point, rows(previous["history"]), numeric(legacyContainer["effective_cpu_cores"]), capacity, now)
-		after.HistoryCompactedAt = now
-	} else {
-		err = appendHistory(files.HistoryFile(), point)
-	}
-	if err != nil {
-		return err
+	after.HistoryCompactedAt, after.HistoryCapacity = before.HistoryCompactedAt, before.HistoryCapacity
+	if point != nil {
+		after.HistoryCapacity = capacity
+		sinceCompaction := now.Sub(before.HistoryCompactedAt)
+		if _, err := os.Stat(files.HistoryFile()); err != nil || before.HistoryCapacity != capacity || sinceCompaction < 0 || sinceCompaction >= historyCompactEvery {
+			legacyContainer, _ := previous["container"].(map[string]any)
+			err = compactHistory(files.HistoryFile(), point, rows(previous["history"]), numeric(legacyContainer["effective_cpu_cores"]), capacity, now)
+			after.HistoryCompactedAt = now
+		} else {
+			err = appendHistory(files.HistoryFile(), point)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	// Counters are disposable; losing them costs one CPU reading. The snapshot
 	// also carries observed task outcomes, so it is synced before replacing.

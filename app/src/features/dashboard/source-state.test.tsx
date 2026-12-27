@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { render, screen, within } from '@testing-library/react'
 import { TelemetrySourceProvider } from '@/components/telemetry-card'
 import { demoTelemetry } from '@/lib/demo'
+import { InDashboard } from '@/test/dashboard'
 import { Overview } from './overview'
 import { ServicesPage } from './services'
 import type { TelemetrySnapshot } from '@/types'
@@ -19,10 +20,12 @@ function views(
 ) {
   return (
     <TelemetrySourceProvider value={{ available: !!snapshot, pending, error, retry }}>
-      <Suspense>
-        <Overview snapshot={snapshot} now={now} loading={false} onPageChange={() => {}} />
-        <ServicesPage snapshot={snapshot} now={now} />
-      </Suspense>
+      <InDashboard>
+        <Suspense>
+          <Overview snapshot={snapshot} now={now} loading={false} issues={[]} />
+          <ServicesPage snapshot={snapshot} now={now} />
+        </Suspense>
+      </InDashboard>
     </TelemetrySourceProvider>
   )
 }
@@ -42,11 +45,10 @@ describe('shared services source state', () => {
     expect(serviceCard().getByRole('alert')).toHaveTextContent('Synthetic telemetry failure')
     expect(screen.queryByText('0 active')).not.toBeInTheDocument()
     expect(screen.queryByText('Not enabled')).not.toBeInTheDocument()
-    expect(screen.queryByText('Service health is not enabled')).not.toBeInTheDocument()
+    expect(screen.queryByText('Service health needs the collector')).not.toBeInTheDocument()
     view.rerender(views(undefined))
     expect(metric().getByText('Not enabled')).toBeInTheDocument()
-    expect(serviceCard().getByText('Not enabled')).toBeInTheDocument()
-    expect(serviceCard().getByText('Service health is not enabled')).toBeInTheDocument()
+    expect(serviceCard().getByText('Service health needs the collector')).toBeInTheDocument()
     expect(serviceCard().queryByRole('alert')).not.toBeInTheDocument()
   })
   it('labels initial loading without reporting healthy or disabled services', () => {
@@ -80,7 +82,7 @@ describe('shared services source state', () => {
     expect(metric().getByText('Last observed state · monitoring data is stale')).toBeInTheDocument()
     expect(serviceCard().getByTitle(`Last reported status: Stale`)).toHaveTextContent('Stale')
     snapshot.collected_at = new Date(now).toISOString()
-    snapshot.services = [{ ...snapshot.services[0], state: 'active', error: 'Read failed' }]
+    snapshot.services = [{ ...snapshot.services![0], state: 'active', error: 'Read failed' }]
     view.rerender(views(snapshot))
     expect(metric().getByText('0 / 1')).toBeInTheDocument()
     expect(serviceCard().getByText('0 active')).toHaveClass('text-amber-800')
@@ -88,7 +90,7 @@ describe('shared services source state', () => {
   })
   it('shows healthy fresh readings even during a background refresh', () => {
     const snapshot = demoTelemetry(now)
-    snapshot.services = [{ ...snapshot.services[0], state: 'active' }]
+    snapshot.services = [{ ...snapshot.services![0], state: 'active' }]
     render(views(snapshot, true))
     expect(metric().getByText('1 / 1')).toBeInTheDocument()
     expect(serviceCard().getByText('1 active')).toHaveClass('text-emerald-700')

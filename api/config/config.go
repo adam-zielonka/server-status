@@ -6,8 +6,9 @@
 //   - server and collector are managed only in the root-owned file. They hold
 //     credentials, the listener, storage locations and the registry of programs
 //     the collector may execute.
-//   - monitoring describes what is observed. The dashboard's settings panel may
-//     replace it, but it can only refer to registered programs by name.
+//   - monitoring describes what is observed and holds the defaults of every
+//     dashboard setting. The settings pages override single settings, which are
+//     stored separately; they can only refer to registered programs by name.
 package config
 
 import (
@@ -25,7 +26,12 @@ import (
 )
 
 // Version is the configuration file format described in docs/configuration.md.
-const Version = 2
+// Version 2 files (6.x) are still read: they differ only in how Tailscale is
+// switched on and lack the settings added in 7.0.
+const (
+	Version         = 3
+	previousVersion = 2
+)
 
 const (
 	DefaultSessionTTLSeconds = 43200
@@ -67,20 +73,88 @@ type Collector struct {
 }
 
 type Monitoring struct {
-	Ports            Ports       `json:"ports"`
-	Intervals        Intervals   `json:"intervals"`
-	CPUCapacityCores *float64    `json:"cpu_capacity_cores,omitempty"`
-	Tailscale        bool        `json:"tailscale"`
-	Services         []Unit      `json:"services"`
-	Directories      []Directory `json:"directories"`
-	Tasks            []Job       `json:"tasks"`
-	Databases        []Database  `json:"databases"`
-	Tunnels          []Tunnel    `json:"tunnels"`
+	Modules          Modules   `json:"modules"`
+	Alerts           Alerts    `json:"alerts"`
+	Ports            Ports     `json:"ports"`
+	Intervals        Intervals `json:"intervals"`
+	CPUCapacityCores *float64  `json:"cpu_capacity_cores"`
+	// Tailscale is the version 2 switch. It is accepted only in version 2
+	// files and becomes modules.tailscale when read.
+	Tailscale   *bool       `json:"tailscale,omitempty"`
+	Services    []Unit      `json:"services"`
+	Directories []Directory `json:"directories"`
+	Tasks       []Job       `json:"tasks"`
+	Databases   []Database  `json:"databases"`
+	Tunnels     []Tunnel    `json:"tunnels"`
 	// DiscoverTunnels adds running cloudflared connectors with a loopback
 	// --metrics listener to the configured tunnels.
 	DiscoverTunnels bool          `json:"discover_tunnels"`
 	BackupStores    []BackupStore `json:"backup_stores"`
 	Software        Software      `json:"software"`
+}
+
+// Module identifiers. A module is one part of the dashboard that can be turned
+// off: the collector then skips it, the API stops serving it and every
+// dashboard hides it.
+const (
+	ModuleResources    = "resources"
+	ModuleServices     = "services"
+	ModulePorts        = "ports"
+	ModuleProcesses    = "processes"
+	ModuleFilesystems  = "filesystems"
+	ModuleDirectories  = "directories"
+	ModuleDatabases    = "databases"
+	ModuleBackupStores = "backup_stores"
+	ModuleNetwork      = "network"
+	ModuleTailscale    = "tailscale"
+	ModuleTunnels      = "tunnels"
+	ModuleSystem       = "system"
+	ModuleTasks        = "tasks"
+	ModuleSoftware     = "software"
+)
+
+// ModuleIDs lists every module in the order the dashboard presents them.
+var ModuleIDs = []string{
+	ModuleResources, ModuleServices, ModulePorts, ModuleProcesses, ModuleFilesystems,
+	ModuleDirectories, ModuleDatabases, ModuleBackupStores, ModuleNetwork, ModuleTailscale,
+	ModuleTunnels, ModuleSystem, ModuleTasks, ModuleSoftware,
+}
+
+// Modules maps each module identifier to whether it is turned on.
+type Modules map[string]bool
+
+// On reports whether any of the named modules is turned on.
+func (m Modules) On(ids ...string) bool {
+	for _, id := range ids {
+		if m[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultModule is the built-in state of a module. Everything is shown until
+// it is turned off, except Tailscale: it runs a program that may be absent.
+func defaultModule(id string) bool { return id != ModuleTailscale }
+
+// Alerts decide when a reading is reported as an issue on the dashboard.
+type Alerts struct {
+	CPUPercent       int  `json:"cpu_percent"`
+	MemoryPercent    int  `json:"memory_percent"`
+	DiskPercent      int  `json:"disk_percent"`
+	SoftwareUpdates  bool `json:"software_updates"`
+	TailscaleKeyDays int  `json:"tailscale_key_days"`
+}
+
+// DefaultMonitoring returns the built-in value of every setting. Files and
+// saved settings are decoded over it, so an absent field keeps its default.
+func DefaultMonitoring() Monitoring {
+	m := Monitoring{
+		Alerts:    Alerts{CPUPercent: 85, MemoryPercent: 90, DiskPercent: 85, SoftwareUpdates: true, TailscaleKeyDays: 14},
+		Intervals: Intervals{DirectoriesSeconds: 900, RemoteSeconds: 300, SoftwareSeconds: 21600},
+	}
+	m.normalize()
+	return m
 }
 
 // Ports are TCP connection checks made by the HTTP service on request.
@@ -195,9 +269,17 @@ func (c Collector) HistoryFile() string  { return filepath.Join(c.DataDir, "hist
 func (c Collector) StateFile() string    { return filepath.Join(c.DataDir, "state.json") }
 func (c Collector) LockFile() string     { return filepath.Join(c.DataDir, "collector.lock") }
 
-// PanelFile is written by the unprivileged HTTP service and only read by the
-// collector, which treats it as untrusted input.
+// PanelFile holds the settings changed on the dashboard. It is written by the
+// unprivileged HTTP service and only read by the collector, which treats it as
+// untrusted input.
 func (c Collector) PanelFile() string {
+	return filepath.Join(c.DataDir, "panel", "settings.json")
+}
+
+// LegacyPanelFile is the 6.x file that replaced the whole monitoring section.
+// It is read until settings are first saved by 7.0 and never modified, so a
+// return to 6.x finds it as it was.
+func (c Collector) LegacyPanelFile() string {
 	return filepath.Join(c.DataDir, "panel", "monitoring.json")
 }
 
@@ -211,16 +293,20 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, errors.New("configuration file could not be read")
 	}
-	cfg := &Config{}
+	cfg := &Config{Monitoring: DefaultMonitoring()}
 	if err := decodeStrict(body, cfg); err != nil {
 		if legacyShape(body) {
 			return nil, errors.New("configuration uses the 5.x format; convert it with: server-status config migrate")
 		}
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
-	if cfg.Version != Version {
+	if cfg.Version != Version && cfg.Version != previousVersion {
 		return nil, fmt.Errorf("invalid configuration: version must be %d", Version)
 	}
+	if cfg.Version == Version && cfg.Monitoring.Tailscale != nil {
+		return nil, errors.New("invalid configuration: monitoring.tailscale: use monitoring.modules.tailscale in version 3")
+	}
+	cfg.Version = Version
 	cfg.normalize()
 	if problems := cfg.Validate(); len(problems) > 0 {
 		return nil, fmt.Errorf("invalid configuration: %s", summarize(problems))
@@ -286,6 +372,19 @@ func (c *Config) normalize() {
 // normalize fills defaults so the file, the panel and the collector all see
 // the same explicit values.
 func (m *Monitoring) normalize() {
+	modules := make(Modules, len(ModuleIDs))
+	for id, on := range m.Modules {
+		modules[id] = on
+	}
+	for _, id := range ModuleIDs {
+		if _, set := modules[id]; !set {
+			modules[id] = defaultModule(id)
+		}
+	}
+	if m.Tailscale != nil {
+		modules[ModuleTailscale], m.Tailscale = *m.Tailscale, nil
+	}
+	m.Modules = modules
 	if m.Intervals.DirectoriesSeconds == 0 {
 		m.Intervals.DirectoriesSeconds = 900
 	}
@@ -336,6 +435,10 @@ func present[T any](items []T) []T {
 // Clone returns a deep copy, so callers may hold it across later saves.
 func (m Monitoring) Clone() Monitoring {
 	next := m
+	next.Modules = make(Modules, len(m.Modules))
+	for id, on := range m.Modules {
+		next.Modules[id] = on
+	}
 	if m.CPUCapacityCores != nil {
 		capacity := *m.CPUCapacityCores
 		next.CPUCapacityCores = &capacity

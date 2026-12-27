@@ -3,9 +3,12 @@ import { demoTelemetry } from './demo'
 import {
   ageSeconds,
   chartHistory,
+  defaultAlerts,
+  serviceNeedsAttention,
+  serviceSummary,
+  softwareUpdateCount,
   directoryGrowth,
   jobHealth,
-  monitoringAlerts,
   monitoringIssues,
   resourceSampleIsStale,
   latestHistoryPoint,
@@ -13,7 +16,17 @@ import {
   snapshotIsStale,
   withCurrentSample,
 } from './monitoring'
-import type { HistoryPoint, Job } from '@/types'
+import {
+  moduleIds,
+  type Alerts,
+  type HistoryPoint,
+  type Job,
+  type Modules,
+  type TelemetrySnapshot,
+} from '@/types'
+
+const monitoringAlerts = (snapshot: TelemetrySnapshot, at: number, alerts?: Alerts) =>
+  monitoringIssues(snapshot, at, alerts).map((issue) => issue.message)
 
 const now = Date.parse('2026-01-05T12:00:00Z')
 const goodJob: Job = {
@@ -62,7 +75,7 @@ describe('freshness and health', () => {
     const snapshot = demoTelemetry(now)
     snapshot.collected_at = '2026-01-04T00:00:00Z'
     snapshot.jobs = [{ ...goodJob, timer_state: 'inactive' }]
-    snapshot.services[0].state = 'failed'
+    snapshot.services![0].state = 'failed'
     snapshot.history.at(-1)!.memory_percent = 95
     snapshot.tailscale!.services![0].funnel = true
     snapshot.tailscale!.key_days_remaining = 2
@@ -96,7 +109,7 @@ describe('freshness and health', () => {
   it('prioritizes critical issues and links each issue to its diagnostic view', () => {
     const snapshot = demoTelemetry(now)
     snapshot.tailscale!.key_days_remaining = 3
-    snapshot.services[0].state = 'failed'
+    snapshot.services![0].state = 'failed'
     const issues = monitoringIssues(snapshot, now)
     expect(issues[0]).toMatchObject({ severity: 'critical', page: 'services' })
     expect(issues.find((issue) => issue.id === 'node-key')).toMatchObject({ page: 'network' })
@@ -112,8 +125,8 @@ describe('freshness and health', () => {
         `Example application tunnel: tunnel ${status}`,
       )
     }
-    delete snapshot.tunnels
-    delete snapshot.software
+    snapshot.tunnels = null
+    snapshot.software = null
     expect(monitoringAlerts(snapshot, now)).toEqual([])
   })
 })
@@ -140,10 +153,71 @@ describe('current sample and rejected settings', () => {
     snapshot.config_error = 'Example problem'
     expect(monitoringIssues(snapshot, now)).toContainEqual({
       id: 'settings',
-      message: 'Panel settings were rejected; the collector is using the configuration file.',
+      message: 'Saved settings were rejected; the collector is using the configuration file.',
       page: 'settings',
       severity: 'warning',
+      module: undefined,
     })
+  })
+})
+
+describe('alert settings and modules', () => {
+  it('uses the thresholds chosen in the settings', () => {
+    const snapshot = demoTelemetry(now)
+    snapshot.history.at(-1)!.cpu_percent = 70
+    snapshot.history.at(-1)!.memory_percent = 96
+    expect(monitoringAlerts(snapshot, now)).toContain('Memory working set is high (96.0%).')
+    expect(monitoringAlerts(snapshot, now).join()).not.toContain('CPU usage')
+    const alerts = { ...defaultAlerts, cpu_percent: 60, memory_percent: 99 }
+    expect(monitoringAlerts(snapshot, now, alerts)).toContain('CPU usage is high (70.0%).')
+    expect(monitoringAlerts(snapshot, now, alerts).join()).not.toContain('Memory working set')
+    // Critical starts at 95%, or at the threshold when that is higher.
+    expect(
+      monitoringIssues(snapshot, now).find((issue) => issue.id === 'memory_percent'),
+    ).toMatchObject({ severity: 'critical', module: 'resources', page: 'processes' })
+    snapshot.history.at(-1)!.memory_percent = 99.5
+    expect(
+      monitoringIssues(snapshot, now, alerts).find((issue) => issue.id === 'memory_percent'),
+    ).toMatchObject({ severity: 'critical' })
+  })
+  it('reports software updates and the Tailscale key only as configured', () => {
+    const snapshot = demoTelemetry(now)
+    expect(monitoringAlerts(snapshot, now)).toContain('2 software updates available.')
+    const quiet = { ...defaultAlerts, software_updates: false, tailscale_key_days: 0 }
+    expect(monitoringAlerts(snapshot, now, quiet).join()).not.toContain('software updates')
+    snapshot.software!.tools = snapshot.software!.tools.slice(1)
+    snapshot.software!.apt!.updates = snapshot.software!.apt!.updates.slice(0, 1)
+    snapshot.software!.tools[0].status = 'current'
+    expect(monitoringAlerts(snapshot, now)).toContain('1 software update available.')
+    snapshot.tailscale!.key_days_remaining = 5
+    expect(monitoringAlerts(snapshot, now)).toContain('The Tailscale node key expires in 5 days.')
+    expect(monitoringAlerts(snapshot, now, quiet).join()).not.toContain('node key')
+    snapshot.tailscale!.key_days_remaining = 1
+    expect(monitoringAlerts(snapshot, now)).toContain('The Tailscale node key expires in 1 day.')
+    snapshot.tailscale!.key_days_remaining = 0
+    expect(monitoringAlerts(snapshot, now, quiet)).toContain('The Tailscale node key has expired.')
+  })
+  it('names the module of every issue and stays silent about modules that are off', () => {
+    const snapshot = demoTelemetry(now)
+    snapshot.services![0].state = 'failed'
+    snapshot.jobs![0].status = 'failure'
+    snapshot.jobs![1].timer_state = 'inactive'
+    snapshot.directories![0].error = 'Unavailable'
+    snapshot.backup_stores![0].status = 'failure'
+    snapshot.tailscale!.online = false
+    const modules = new Set(monitoringIssues(snapshot, now).map((issue) => issue.module))
+    for (const id of ['services', 'tasks', 'directories', 'backup_stores', 'tailscale', 'software'])
+      expect(modules).toContain(id)
+    const off = demoTelemetry(
+      now,
+      Object.fromEntries(moduleIds.map((id) => [id, false])) as Modules,
+    )
+    expect(monitoringIssues(off, now)).toEqual([])
+    expect(serviceSummary(off, 'ready')).toMatchObject({ state: 'unconfigured' })
+    expect(withCurrentSample(undefined, null)).toEqual([])
+    expect(softwareUpdateCount(demoTelemetry(now).software!)).toBe(2)
+    expect(serviceNeedsAttention(snapshot.services![0])).toBe(true)
+    expect(serviceNeedsAttention(snapshot.services![1])).toBe(false)
   })
 })
 

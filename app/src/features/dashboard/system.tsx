@@ -68,8 +68,8 @@ export function SystemPage({
           />
         ) : (
           <EmptyState
-            title="Container monitoring is not enabled"
-            description="Configure the operations collector to inspect visible cgroup limits and PID 1 lifetime."
+            title="Allocation needs the collector"
+            description="Install the collector to inspect visible cgroup limits and PID 1 lifetime."
           />
         )}
       </TelemetryCard>
