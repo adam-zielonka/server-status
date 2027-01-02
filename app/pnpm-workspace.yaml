@@ -10,5 +10,6 @@ allowBuilds:
 # have their own advisory, so the pin follows the patched 11.x line.
 # https://github.com/advisories/GHSA-g3hv-75wg-m249
 # https://github.com/advisories/GHSA-cf2h-pxjq-68xw
+# https://github.com/advisories/GHSA-p9q2-3w37-w9wr
 overrides:
-  'minimatch@>=7 <11.0.7': 11.0.12
+  'minimatch@>=7 <11.0.25': ^11.0.31
