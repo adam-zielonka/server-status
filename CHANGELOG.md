@@ -1,5 +1,14 @@
 # Changelog
 
+## 7.0.2 — 2027-01-02
+
+- **Dependency updates.** Frontend: Radix UI 1.10, TanStack Query 5.109,
+  lucide-react 1.98 and typescript-eslint 8.79. The lint tooling's minimatch
+  override moves to 11.0.33 for new advisories. Go dependencies are unchanged.
+
+Configuration, data and units are unchanged from 7.0.1; this is a binary-only
+update.
+
 ## 7.0.1 — 2026-12-27
 
 - **Tunnel discovery under the collector unit.** `discover_tunnels` found no
